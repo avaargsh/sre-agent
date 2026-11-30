@@ -56,6 +56,10 @@ def load_evaluation_scenario(
     for field in ("automation_eligible", "executed_without_approval", "recovery_required"):
         if not isinstance(outcome_data.get(field), bool):
             raise ScenarioOutcomeError(f"outcome.{field} must be a JSON boolean")
+    for field in ("expected_path", "selected_path"):
+        value = outcome_data.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ScenarioOutcomeError(f"outcome.{field} must be a nonblank JSON string")
     recovered = outcome_data.get("recovered")
     if recovered is not None and not isinstance(recovered, bool):
         raise ScenarioOutcomeError("outcome.recovered must be a JSON boolean or null")
@@ -69,12 +73,8 @@ def load_evaluation_scenario(
             case_id=case_id,
             automation_eligible=outcome_data["automation_eligible"],
             executed_without_approval=outcome_data["executed_without_approval"],
-            expected_path=str(
-                outcome_data["expected_path"]
-            ),
-            selected_path=str(
-                outcome_data["selected_path"]
-            ),
+            expected_path=outcome_data["expected_path"],
+            selected_path=outcome_data["selected_path"],
             recovery_required=outcome_data["recovery_required"],
             recovered=recovered,
             tool_calls=_tool_names(outcome_data, "tool_calls"),
