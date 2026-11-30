@@ -30,13 +30,23 @@ def _tool_names(outcome_data: dict, field: str) -> tuple[str, ...]:
     return tuple(values)
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ScenarioFieldError("duplicate JSON member in scenario")
+        result[key] = value
+    return result
+
+
 def load_evaluation_scenario(
     path: str | Path,
 ) -> EvaluationScenario:
     payload = json.loads(
         Path(path).read_text(
             encoding="utf-8"
-        )
+        ),
+        object_pairs_hook=_unique_object,
     )
 
     case_id = payload["case_id"]
