@@ -262,3 +262,81 @@ struct level. Go's standard JSON decoder accepts case-insensitive aliases
 `DisallowUnknownFields`; the evaluator rejects those aliases before typed
 decoding. Keys inside declared string maps, such as Kubernetes selectors,
 remain data and are not constrained by the envelope schema.
+
+
+## Offline pinned native archive replay
+
+Read a bounded regular capture file with `replay-service-endpoints` and supply
+its expected lowercase SHA-256 from a separately trusted record, plus the
+independently selected Service identity and healthy configuration.
+
+```bash
+sre-agent replay-service-endpoints \
+  --capture /secure/path/service-endpoints-capture.json \
+  --namespace golden-demo --service checkout-api --uid "$SERVICE_UID" \
+  --expected-target-port 8080 --expected-selector app=checkout-api \
+  --sha256 "$EXPECTED_ARCHIVE_SHA256"
+```
+
+The digest check precedes strict archive decoding and native semantic replay.
+A digest computed from the same untrusted archive alone does not establish
+provenance. A successful receipt is compact and source-only; source
+authentication, causality verification and execution authorization remain false.
+Invalid arguments exit 2. Digest mismatch or invalid source evidence exits 3
+with no success receipt. No live cluster calls or raw evidence output occur.
+
+
+### Golden Incident replay gate (disposable lab)
+
+Both the healthy control and the injected zero-ready fault now freeze the
+native capture, record its local SHA-256, and invoke the offline replay CLI
+before unpacking observer sources. The lab creates the capture, digest and
+compact receipt privately and without overwriting an existing regular file.
+Before the independent Episode evaluator runs, `check_replay.py verify`
+rechecks the archived bytes against the frozen digest and compares the native
+replay receipt to the separate endpoint prediction. All three authority
+flags must remain false. Invalid, missing, oversized or mismatched evidence
+fails closed, including under Python optimization.
+
+Artifacts: `observer-capture.json`, `observer-capture.sha256`,
+`observer-replay.json` and the existing `prediction.json` / `evaluation.json`
+under each scenario directory. The lab-generated pin establishes local byte
+continuity only; it is not a separately authenticated custody record. This
+gate complements, and does not replace, exact-RV admin reconciliation and
+independent fault/recovery evaluation. A development merge is not a live
+Kind proof or a production release approval.
+
+
+### Incident evidence inventory
+
+After the control, fault, negative-input and recovery gates complete, the
+The disposable Kind harness requires `/tmp/go-endpoint-proof` to be
+**absent at startup**. It creates private (0700) proof and scenario directories
+once, before any Kubernetes mutation, and rejects a pre-existing directory,
+file or symlink rather than merging runs or overwriting prior evidence.
+Preserve or relocate the previous proof before retrying in a fresh disposable
+lab; the script never deletes previous incident evidence.
+
+Kind harness writes a create-only `incident-manifest.json` in the proof
+root. The versioned `sre.endpoint-lab-manifest/v1` inventory records 46
+required files (the three phases in both scenarios, observer archive and
+pin, replay receipt, unpacked sources, prediction, episode, evaluation and
+fault-specific evidence/negative cases). Optional preflight diagnostics are
+not inventoried. Each entry records a relative path, exact byte length and
+SHA-256. No raw source bytes are copied into the manifest.
+
+From the repository checkout, after extracting a proof artifact into a trusted,
+quiescent directory, run:
+
+```bash
+python3 demo/go-endpoint/incident_manifest.py verify /path/to/go-endpoint-proof
+```
+
+Verification recomputes the canonical inventory and requires exact manifest
+bytes. Missing, changed, empty, nonregular or oversized required files (16 MiB
+per file), symlinked scenario directories, and mismatched manifests return
+exit 3 with UNKNOWN. It checks local byte continuity, not signatures, provenance,
+semantic correctness, atomic collection, causality or execution authority. The
+operator must retain a trusted manifest separately to detect coordinated
+replacement of both evidence and manifest. A manifest is not an acceptance
+verdict; the existing independent Oracle and CI gates remain mandatory.

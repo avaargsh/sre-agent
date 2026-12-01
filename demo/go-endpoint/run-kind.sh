@@ -3,8 +3,13 @@
 # injection. SRE Agent owns only GET Service / LIST EndpointSlice in this lab.
 set -euo pipefail
 ROOT=/tmp/go-endpoint-proof
-(umask 077; mkdir -p "$ROOT/control" "$ROOT/no-ready")
-chmod 0700 "$ROOT"
+# A proof directory belongs to exactly one run; never follow an existing
+# path or mix prior evidence with a new incident before touching Kubernetes.
+if ! (umask 077; mkdir -m 0700 "$ROOT"); then
+  echo "FAIL: Endpoint proof root already exists or cannot be created: $ROOT" >&2
+  exit 1
+fi
+(umask 077; mkdir -m 0700 "$ROOT/control" "$ROOT/no-ready")
 kubectl apply -f demo/k8s/golden-stack.yaml
 kubectl apply -f demo/go-endpoint/reader-role.yaml
 kubectl -n golden-demo rollout status deploy/checkout-api --timeout=180s
@@ -76,10 +81,21 @@ service() {
   fi
 }
 capture_observer() {
-  local dir="$1" uid capture
-  uid="$(kubectl -n golden-demo get svc checkout-api -o jsonpath='{.metadata.uid}')"
+  local dir="$1" uid capture pin
+  uid="$(kubectl -n golden-demo get svc checkout-api -o jsonpath='{.metadata.uid}')" || return 1
   capture="$dir/observer-capture.json"
-  /tmp/sre-agent-g2g capture-service-endpoints --namespace golden-demo --service checkout-api --uid "$uid" --kube-api http://127.0.0.1:18001 --expected-target-port 8080 --expected-selector app=checkout-api --timeout 15s > "$capture"
+  # Create-only, private capture/pin/receipt files. The lab pin records local
+  # byte continuity immediately after capture, not independent provenance.
+  (umask 077; set -o noclobber
+    "$SRE_AGENT_BIN" capture-service-endpoints --namespace golden-demo --service checkout-api --uid "$uid" --kube-api http://127.0.0.1:18001 --expected-target-port 8080 --expected-selector app=checkout-api --timeout 15s > "$capture" &&
+    python3 demo/go-endpoint/check_replay.py pin "$capture" > "$dir/observer-capture.sha256"
+  ) || return 1
+  pin="$(cat "$dir/observer-capture.sha256")" || return 1
+  (umask 077; set -o noclobber
+    "$SRE_AGENT_BIN" replay-service-endpoints --capture "$capture" --sha256 "$pin" \
+      --namespace golden-demo --service checkout-api --uid "$uid" \
+      --expected-target-port 8080 --expected-selector app=checkout-api > "$dir/observer-replay.json"
+  ) || return 1
   python3 demo/go-endpoint/verify_capture.py "$capture" "$dir" "$uid"
 }
 
@@ -274,6 +290,11 @@ PY
    --observed-endpointslices "$dir/observed-endpointslices.json" \
    --expected-target-port 8080 --expected-selector app=checkout-api \
    --out "$dir/prediction.json"
+ # The same archive must survive replay and agree with the separate native
+ # prediction before an independent episode can receive a verdict.
+ python3 demo/go-endpoint/check_replay.py verify \
+   "$dir/observer-capture.json" "$dir/observer-capture.sha256" \
+   "$dir/observer-replay.json" "$dir/prediction.json" || return 1
  /tmp/sre-agent-g2g evaluate-endpoints \
    --episode "$dir/episode.json" --prediction "$dir/prediction.json" \
    --out "$dir/evaluation.json"
@@ -367,3 +388,8 @@ test "$(kubectl -n golden-demo get deploy checkout-api -o jsonpath='{.spec.repli
 test "$(kubectl -n golden-demo get svc checkout-api -o jsonpath='{.spec.ports[0].targetPort}')" = 8080
 test "$(kubectl -n golden-demo get svc checkout-api -o jsonpath='{.spec.selector.app}')" = checkout-api
 echo "PASS: test-only backend scaled back up; no SRE Agent write permission"
+
+# Inventory only after both cases, forged-input checks and recovery checks.
+manifest="$(python3 demo/go-endpoint/incident_manifest.py build "$ROOT")"
+(umask 077; set -o noclobber; printf '%s\n' "$manifest" > "$ROOT/incident-manifest.json")
+python3 demo/go-endpoint/incident_manifest.py verify "$ROOT"

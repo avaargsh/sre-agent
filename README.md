@@ -1,8 +1,8 @@
 # Agentic AIOps
 
-> **Go experimental development baseline (2026-11-24, main@4a336e0):** The Go CLI supports scoped Alertmanager `plan-alert`, **read-only** Kubernetes/Prometheus `investigate-alert`, offline `verify-alert-evidence`, SLI and fault Oracles, RCA human-review policy verification, and laboratory-only signed evidence controls. PRs #104–#106 hardened native JSON field admission across Observer, SLI and Service/EndpointSlice Oracles; case-insensitive aliases are checked against typed schemas while case-sensitive map keys and opaque `json.RawMessage` remain data. These are independently integrated development features, not an end-to-end production-approved Go SRE Agent. The legacy Python Golden Incident is a separate historical demo, **not proof the Go CLI has a production remediation workflow**. See [Go rewrite plan](docs/go-rewrite-plan.md) and [SRE Golden Incident P0 acceptance plan](docs/sre-p0-golden-path.md).
+> **Go experimental development baseline (2026-11-25):** The Go CLI supports scoped Alertmanager `plan-alert`, **read-only** Kubernetes/Prometheus `investigate-alert`, offline `verify-alert-evidence`, SLI and fault Oracles, RCA human-review policy verification, laboratory-only signed evidence controls, and native Service/EndpointSlice capture plus digest-pinned offline Oracle replay. The disposable-Kind Golden Incident harness now gates its independent Episode evaluation on the frozen native replay receipt matching the separate endpoint prediction. PRs #104–#106 hardened native JSON field admission across Observer, SLI and Service/EndpointSlice Oracles; case-insensitive aliases are checked against typed schemas while case-sensitive map keys and opaque `json.RawMessage` remain data. These are independently integrated development features, not an end-to-end production-approved Go SRE Agent. The legacy Python Golden Incident is a separate historical demo, **not proof the Go CLI has a production remediation workflow**. See [Go rewrite plan](docs/go-rewrite-plan.md) and [SRE Golden Incident P0 acceptance plan](docs/sre-p0-golden-path.md).
 >
-> These are **development features**, not authenticated alert provenance, independent RCA truth, verified production recovery, or permission to modify a real cluster. #11 SFT/GRPO remains Draft and CPU-only validation does not prove GPU training. The code baseline `4a336e0` has **not** yet received full-repository Go race/vet/build and live Kind proof; pre-merge or isolated-package checks must not be called final-`main` certification.
+> These are **development features**, not authenticated alert provenance, independent RCA truth, verified production recovery, or permission to modify a real cluster. #11 SFT/GRPO remains Draft and CPU-only validation does not prove GPU training. The current main tree has **not** yet received verified exact-main full-repository Go race/vet/build and live Kind acceptance; pre-merge or isolated-package checks must not be called final-`main` certification.
 >
 > Read-only example: `go run ./cmd/sre-agent verify-bundle --scenario --file benchmarks/scenarios/checkout-latency.json`. `STRUCTURALLY_VALID` and `STRUCTURALLY_LINKED` attest only internal consistency, **not source authentication**.
 
@@ -11,6 +11,125 @@ Evidence-first Agentic incident investigation and safe remediation, with a runna
 ## Go read-only investigation baseline
 
 The current Go entrypoints accept original Alertmanager bytes, an operator-pinned cluster/namespace/deployment, and explicit read-only Kubernetes/Prometheus credentials. `plan-alert` produces an untrusted scoped candidate; `investigate-alert` collects a bounded v1 Evidence Bundle; `verify-alert-evidence` independently replays its structural linkage and returns `UNKNOWN` on mismatches. No part of this path approves an execution Permit or makes a production write.
+
+## Five-minute offline Endpoint RCA demo
+
+From a local repository checkout with Python 3.11 or later:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+agentic-aiops demo-endpoint --case scale-zero
+agentic-aiops demo-endpoint --case readiness
+```
+
+No Kubernetes cluster, model API, credentials, fixture downloads, or
+external services are needed to run these two synthetic examples after
+installation. The command builds local synthetic snapshots in a temporary
+directory and uses the ordinary Endpoint RCA rendering and topology
+assessment path. It writes JSON to stdout and removes the temporary files.
+The installed command can be run from another working directory.
+
+- `scale-zero` (default): zero ready endpoints and no matching Pods, with a
+  template-matched Deployment candidate reporting desired and available
+  replicas equal to zero.
+- `readiness`: zero ready endpoints and a matching Pod with a resolved
+  Deployment owner chain, an availability shortfall and a reported False
+  Ready condition.
+
+Each output is an `endpoint-offline-demo/v1` envelope with
+`synthetic: true`, the selected case and a complete offline RCA report.
+Inspect `report.topology_context.replica_assessment`,
+`report.topology_context.readiness_assessment` and
+`report.investigation_plan` to compare the two observations. The examples
+are not authentic captures and do not constitute native Go Oracle replay,
+real fault reproduction, independent root-cause verification, or execution
+authorization. The three root-cause candidates remain unverified.
+
+For a source checkout without packaging/build dependencies, the Python
+module entry point is also available (from the repository root):
+
+```bash
+PYTHONPATH=src python -m agentic_aiops.cli demo-endpoint --case readiness
+```
+
+### Export and replay synthetic demo inputs
+
+The default demo output is a report. Export and replay the synthetic fixture
+directly without extracting files:
+
+```bash
+agentic-aiops demo-endpoint --case readiness --format fixture > demo-fixture.json
+agentic-aiops render-endpoint-fixture demo-fixture.json
+```
+
+The replay command accepts a local regular file up to 20 MiB, validates the
+fixture wrapper and uses the existing capture and topology validators.
+The report retains the synthetic marker and adds `fixture_sha256`, the digest
+of the exact supplied file bytes. The nested input digests use canonical JSON.
+The case name is a supplied label, not an independently verified fault.
+Malformed fixtures exit with status 2 and no report. This is Python offline
+replay, not Go Oracle acceptance or real incident evidence.
+
+To inspect the inputs individually or reproduce the report using the normal
+archive and topology commands, the manual extraction path remains available:
+
+```bash
+agentic-aiops demo-endpoint --case readiness --format fixture > demo-fixture.json
+python - <<'PY'
+import json
+from pathlib import Path
+
+fixture = json.loads(Path("demo-fixture.json").read_text(encoding="utf-8"))
+assert fixture["schema_version"] == "endpoint-offline-fixture/v1"
+assert fixture["synthetic"] is True
+for field, filename in (("capture", "demo-capture.json"), ("topology", "demo-topology.json")):
+    # Canonical serialization preserves the demo report's exact input hashes.
+    with Path(filename).open("x", encoding="utf-8") as output:
+        output.write(json.dumps(fixture[field], sort_keys=True, separators=(",", ":")))
+PY
+agentic-aiops render-endpoint-capture demo-capture.json --format rca-json --topology-snapshot demo-topology.json
+```
+
+Use a fresh working directory: extraction refuses to overwrite existing
+files.
+
+The offline fixture, capture and topology readers require a bounded regular
+file and safe POSIX no-follow/nonblocking open support (Linux/macOS/WSL).
+Final-component symlinks, FIFOs, directories, empty and oversized inputs are
+rejected. Use a trusted parent directory and the actual file path; this
+check does not authenticate provenance or guarantee immutable custody.
+
+The exported wrapper explicitly marks both inputs synthetic. Keep
+the wrapper with any extracted inputs, which are not actual Kubernetes
+API responses. The capture includes a fixed synthetic read timeline,
+expected target port and selector, resourceVersions and source digests
+using the native Go collector's report fields. This prepares fixtures for
+native replay; the Python round-trip checks do not establish that the Go
+Oracle has accepted them. Do not use demo data as live incident evidence.
+
+### Verify an installed CLI
+
+From a repository checkout, after installation in the activated virtual environment:
+
+```bash
+python scripts/verify_installed_endpoint.py --cli "$(command -v agentic-aiops)"
+```
+
+Use an absolute path to a trusted CLI executable. The smoke check runs in
+a temporary working directory without inherited PYTHONPATH/PYTHONHOME,
+checks both synthetic cases, default output determinism, invalid-argument
+rejection and selected authority flags. It emits a small JSON PASS receipt
+only after all checks succeed. A PASS establishes CLI behavior, not the
+executable's provenance, package origin, production eligibility or real
+fault reproduction.
+
+The Python CI matrix additionally builds a non-editable wheel, installs it
+without dependencies into a fresh virtual environment, and runs the same
+smoke check. This is a separate CI step after the existing exact-tree
+verification; the exact-tree pytest artifact alone does not prove wheel
+installation success.
 
 ## Offline evaluation quickstart
 
@@ -28,6 +147,197 @@ evaluator needs no cluster, model endpoint, Temporal service, or credentials.
 The scenario is a source-tree fixture, not part of the wheel; when running
 from another directory, pass its absolute path. The scores describe that
 fixture only, not live detection accuracy or permission to remediate.
+
+To render its Python evidence bundle as a local Markdown RCA report:
+
+```bash
+agentic-aiops render-rca benchmarks/scenarios/checkout-latency.json --scenario
+```
+
+For a standalone Python `EvidenceBundle` JSON file, omit `--scenario`.
+The report preserves supplied hypothesis statuses and evidence references;
+it does not independently verify claims or authorize actions. The command
+reads only local input and writes to stdout. It is not a Go evidence-bundle
+converter or validator. Treat report content from untrusted files as data.
+
+For machine-readable output, select the versioned JSON format:
+
+```bash
+agentic-aiops render-rca benchmarks/scenarios/checkout-latency.json --scenario --format json
+```
+
+The `rca-report/v1` report separates supplied hypothesis status from local
+reference checks. Missing or multiply defined evidence IDs are reported
+explicitly; empty references are not resolved. A resolved reference is
+not proof of causal correctness or source authenticity. Both
+`independently_verified` and `execution_authorized` remain false.
+The default Markdown format is unchanged.
+
+The JSON report also includes `timeline` and `undated_events`. It combines
+supplied observations and change events, sorting explicit-offset timestamps
+by UTC instant with up to nine fractional digits. The original timestamps
+are retained. Missing or invalid timestamps stay in `undated_events` with
+an explicit status; equal instants retain input order (evidence before
+changes). This supports investigation but does not establish causal order,
+source authenticity or recovery. Leap seconds and timestamps without
+explicit offsets are not parsed.
+
+### Offline Go Endpoint observation summary
+
+After collecting a `sre.service-endpoints-capture/v1` archive with the Go
+`sre-agent capture-service-endpoints` command, summarize the local file:
+
+```bash
+agentic-aiops render-endpoint-capture /secure/path/service-endpoints-capture.json
+```
+
+The JSON `endpoint-observation-summary/v1` includes the reported Service
+identity, classification, ready endpoint count, timestamps and SHA-256
+bindings. It checks the three archived source byte digests against the
+supplied report and requires identical before/after Service bytes. It also
+parses archived Service and EndpointSliceList JSON without duplicate keys,
+checks Service kind when present and exact namespace/name/UID against the
+reported target, and requires an EndpointSliceList with an items array.
+The native Go collector test fixture omits Service kind; that omission
+is accepted while explicit non-Service kinds are rejected.
+`slice_membership` distinguishes slices with matching Service owner UID
+from label-only slices, rejects off-scope or duplicate slice identities,
+mismatched Service owners, missing owners on built-in controller-managed
+slices, pagination and lists exceeding 128 items. These are structural
+membership checks, not a full Go Oracle replay or readiness validation. The
+`source_service_identity_matches_report` flag means internal identity agreement,
+not authenticated provenance or verified endpoint readiness. Raw source bodies
+are not printed. Invalid inputs produce exit 2 without a
+partial summary. Use an operator-selected regular file.
+
+This is a display of reported observations, not a Go Oracle replay or
+native Kubernetes schema validator. Matching self-reported digests do not
+authenticate a source, validate the reported endpoint count or timestamps,
+prove a root cause, or authorize execution. The four authority flags remain
+false. See [Go Endpoint observation](docs/go-endpoint-oracle.md).
+
+For a structured RCA projection of the same archive, use:
+
+```bash
+agentic-aiops render-endpoint-capture /secure/path/service-endpoints-capture.json --format rca-json
+```
+
+This reuses `rca-report/v1`, attaches the original observation summary and
+capture digest, and places the reported observation on the incident timeline.
+Severity is unknown. Only a reported zero-ready observation with count zero
+produces three explicitly unverified hypotheses (replica availability,
+readiness, and Service selection or EndpointSlice reconciliation). Other
+observations, including inconsistent classification/count pairs, produce
+no hypotheses. No new source authentication, independent verification,
+causality, or execution authority is asserted. The default summary output
+is unchanged.
+
+The Endpoint RCA report also includes an `endpoint-investigation-plan/v1`
+under `investigation_plan`. Each unverified hypothesis is linked to the
+observation and lists distinct pending evidence types and a verification
+question. These are descriptive, read-only investigation requirements,
+not executable tool calls. The reported target and capture SHA are context,
+not trusted scope or permission; `target_verified`, `collection_authorized`
+and `execution_authorized` remain false. An independent operator or policy
+must validate the target and authorize any actual collection. Reports that
+abstain from hypotheses have an empty `checks` list.
+
+### Offline Service topology
+
+Build a local Service-to-Pod-to-ReplicaSet-to-Deployment structural graph:
+
+```bash
+python -m agentic_aiops.offline_topology /secure/path/topology-snapshot.json
+```
+
+Supply a JSON object with four fields: `service` (one Service), `pods`
+(PodList), `replica_sets` (ReplicaSetList) and `deployments`
+(DeploymentList). Generic kubectl List envelopes are accepted if each
+item explicitly declares its kind. All records must belong to the same
+namespace; use operator-selected regular files and a non-paginated inventory.
+
+Output uses `offline-service-topology/v1`, with UID-keyed entities,
+selector-match edges, exact controller-reference edges, unresolved
+relationships and the input file SHA-256. Missing selectors, no matches,
+and missing or mismatched controller identities are explicit unresolved
+observations. Selector matching is not proof of EndpointSlice membership,
+traffic flow or readiness; owner references are not authenticated. Only
+the Pod-to-ReplicaSet-to-Deployment controller chain is currently resolved.
+This local projection neither collects cluster evidence nor authorizes
+execution. To attach a separately supplied topology snapshot to the Endpoint
+RCA report:
+
+```bash
+agentic-aiops render-endpoint-capture /secure/path/service-endpoints-capture.json --format rca-json --topology-snapshot /secure/path/topology-snapshot.json
+```
+
+The optional `topology_context` contains the capture SHA-256, snapshot graph
+and snapshot SHA-256. The reported Service namespace, name and UID must
+match exactly; missing, malformed or mismatched snapshots return exit 2
+without a partial report. This is identity agreement between supplied files,
+not source authentication or proof of a shared cluster or collection time.
+The snapshot graph also contains `deployment_observations` for Deployments
+linked through matching Pods and resolved ReplicaSet controllers. Explicit
+desired, total, ready, available and updated replica counts are preserved;
+missing fields remain null, not inferred zeros (including omitted Kubernetes
+status fields). The reported generation and observedGeneration are compared
+as matches, stale, inconsistent or unknown. A matching generation does not
+establish current cluster health. Deployments without a resolved Pod chain
+are not included in `deployment_observations`. When a nonempty Service
+selector has no matching Pods in the supplied inventory, the separate
+`deployment_candidates` list retains all Deployments whose Pod template
+labels match every selector entry. Candidate replica and generation
+observations preserve missing values and explicit zeros. Candidates have
+`owner_chain_resolved: false`; they are not added to the resolved graph,
+and no unique backend is selected. A matching template is a possible
+investigation target, not proof of Service ownership, outage, or a scale-to-zero
+root cause.
+
+`pod_observations` preserves the reported phase, Ready and PodScheduled
+conditions, regular container readiness, restart counts, current state and
+reason, and whether each declared regular container has a readiness probe.
+Missing fields are null rather than inferred false or zero; explicitly
+empty lists remain empty. Only selector-matching Pods are included. Probe
+parameters, environment variables and raw container messages are not emitted.
+Init/ephemeral containers and actual probe results are not evaluated.
+These are reported snapshot fields, not evidence of current health.
+
+When a topology snapshot is attached, each existing investigation check also
+contains `evidence_coverage` entries for its required evidence, with
+`provided`, `partial`, or `missing` status and JSON Pointer references
+(`report_refs`) into the same report. Provided means the mapped fields
+are present in the supplied context, not that the requirement is proven.
+Stale or unknown Deployment generations and template-only candidates are
+partial. Missing fields are not inferred as zero or false. Probe presence,
+selector matches and reported Endpoint counts provide only partial context;
+they do not contain the full native evidence required for verification.
+
+The attached topology context also includes `replica_assessment`
+(`offline-replica-assessment/v1`). Each resolved Deployment or separate
+template candidate has a report reference and a snapshot-local comparison:
+missing counts, unknown generation, inconsistent reported counts,
+zero desired/available, zero desired with available replicas, availability
+shortfall, or desired availability met. A surplus above desired replicas
+is permitted (for example during a rollout). These classifications do not
+establish the time alignment, freshness, ownership or authenticity of the
+snapshots, service reachability or causal explanation of an incident.
+
+The topology context also includes `readiness_assessment`
+(`offline-readiness-assessment/v1`). It preserves reported Pod Ready
+conditions as reported_ready, reported_not_ready or unknown_readiness,
+and flags incompatible reported conditions or container states as
+inconsistent_status. Container detail is separately classified as
+provided, partial or missing, with explicitly unready container names
+and a reference to the original Pod observation. A Pod can report Ready
+False while all regular containers report ready (for example, readiness
+gates); this alone is not an inconsistency. These snapshot-local
+comparisons do not establish live readiness, probe failure, root cause,
+or temporal consistency across sources.
+
+It does not upgrade hypothesis status, satisfy pending evidence checks,
+verify the target or authorize collection or execution. The option requires
+`--format rca-json`; default summary and standalone topology output remain
+unchanged.
 
 ## Golden Incident v0.1
 
@@ -478,12 +788,26 @@ Real CUDA loading and physical model-effect probes remain separate
 work for the Draft GRPO PR #11.
 ## Development
 
+Python development (Python 3.11 or later):
+
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -q
 ```
+
+Go CLI development (the module declares Go 1.22; the race detector requires a working C toolchain):
+
+```bash
+go test -race ./...
+go vet ./...
+mkdir -p bin
+go build -o bin/sre-agent ./cmd/sre-agent
+bin/sre-agent verify-bundle --scenario --file benchmarks/scenarios/checkout-latency.json
+```
+
+The native Endpoint archive replay CLI and its provenance limitations are documented in [Go Endpoint Oracle](docs/go-endpoint-oracle.md). A successful offline replay is not source authentication, incident-causality proof, or execution authorization.
 
 For cross-repository integration, [four-repo-acceptance](.github/workflows/four-repo-acceptance.yml) verifies pinned public Control Plane, Runtime and Decision commits from this repository's main push CI on disposable kind + Temporal infrastructure.
 
