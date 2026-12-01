@@ -160,6 +160,11 @@ def test_adapter_files_read_only_once_and_never_reopened_after_pin(tmp_path, mon
                 calls[Path(path).name] += 1
         return original(path, flags, *args, **kwargs)
 
+    # The wrapper delegates dir_fd unchanged to the real supported os.open.
+    monkeypatch.setattr(
+        adapter_module.os, "supports_dir_fd",
+        adapter_module.os.supports_dir_fd | {trace},
+    )
     monkeypatch.setattr(adapter_module.os, "open", trace)
     frozen = load(directory, pins)
     with staged_pinned_adapter(frozen) as staged:
