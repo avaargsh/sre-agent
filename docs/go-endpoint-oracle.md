@@ -84,11 +84,48 @@ sre-agent capture-service-endpoints \
   --timeout 15s > /secure/path/service-endpoints-capture.json
 ```
 
-The capture envelope includes the exact pre/post Service and EndpointSlice
-response bytes as base64 JSON byte fields, plus SHA-256 digests, Service and
-EndpointSlice-list resourceVersions, ready endpoint count and an observation
-classification. Protect the output: it is evidence, not a public diagnostic
-artifact. The exported `observe.ReplayServiceEndpoints` function independently revalidates
+The capture envelope remains `sre.service-endpoints-capture/v1`; its nested
+report is `sre.service-endpoints/v3`. It includes the exact pre/post Service
+and EndpointSlice response bytes as base64 JSON byte fields, SHA-256 digests,
+Service and EndpointSlice-list resourceVersions, ready endpoint count and an
+observation classification. The EndpointSlice LIST is bounded to
+`limit=129` and a Service-name label selector, but deliberately sends no
+`resourceVersion` or `resourceVersionMatch` query parameter. With a limit set
+and ResourceVersion unset, Kubernetes uses the Most Recent list semantics.
+The Service GET resourceVersion is not used as an EndpointSlice LIST lower
+bound: Kubernetes ResourceVersions are only comparable within the same
+resource type, and Service and EndpointSlice are different types. The pre/post
+Service GET fence instead requires the same UID, resourceVersion and exact
+bytes, proving that the selected Service configuration remained unchanged
+across the bounded observation interval. This is not an atomic cross-resource
+transaction and does not prove that the EndpointSlice controller had already
+reconciled every upstream Pod change.
+
+The native Service and EndpointSlice decoders also reject non-canonical case
+aliases for schema fields they consume (including nested owner references and
+endpoint conditions), rather than relying on `encoding/json`'s case-insensitive
+field matching. Dynamic label-selector and label-map keys remain data and are
+not treated as schema field names.
+
+The collector rejects empty/zero Service and collection resourceVersions and
+applies a conservative 256-byte UTF-8 bound to the opaque metadata values; it
+never parses or orders them numerically. Freshness metadata is taken from the
+EndpointSlice collection `metadata.resourceVersion`, not individual item
+resourceVersions (which track when each item was last updated). The report
+records the effective `MOST_RECENT` list consistency mode, label selector and
+limit, returned collection resourceVersion, per-read response digest, and UTC
+start/completion timestamps for the ordered Service GET → EndpointSlice LIST
+→ Service GET sequence. `collection_started_at` and the existing
+`observed_at` field bound the overall capture window.
+`ReplayServiceEndpointsObservation` recomputes the prediction and checks that
+the timeline, list semantics, response versions and hashes agree with the
+archived raw bytes. It also rejects replay windows longer than the same
+30-second collector budget; ordered timestamps alone are not sufficient to
+establish a bounded capture. The report keeps
+`source_authenticated=false`; it is evidence, not a public diagnostic
+artifact. `observe.ReplayServiceEndpointsObservation` validates the complete
+capture report, ordered read timeline, read semantics, response versions and
+hashes. The lower-level `observe.ReplayServiceEndpoints` function revalidates
 both Service snapshots, exact-byte/resourceVersion equality, selected UID and
 the EndpointSlice list before recomputing the source-only prediction. The
 `diagnose-endpoints` command can also replay the decoded raw Service and
@@ -176,7 +213,16 @@ construct a constrained Kubernetes LIST request with
 `resourceVersion=<observer RV>&resourceVersionMatch=Exact`.
 The test-admin performs its own read using that version and compares the
 decoded complete LIST with the observer's list before running the unchanged
-Go Oracle. Both original source files and their SHA-256 digests are retained.
+Go Oracle. The helper treats the resourceVersion as an opaque UTF-8 string
+bounded to 256 bytes and URL-encodes it; it does not require decimal digits or
+perform numeric ordering. It opens evidence with no-follow, nonblocking
+flags, accepts only regular files, and reads at most the 2 MiB response bound
+plus one detection byte; final-component symlinks and FIFOs fail closed. It rejects unpaired
+UTF-16 surrogates anywhere in the decoded EndpointSlice JSON, not only in the
+resourceVersion field, and bounds decoded JSON nesting to 64 levels (including
+a fail-closed parser recursion guard). Malformed Unicode or adversarial
+nesting cannot pass through an unrelated annotation or label. Both original
+source files and their SHA-256 digests are retained.
 Unparseable, duplicated-key, paginated or drifting snapshots return UNKNOWN
 without a success verdict. There is no retry that silently selects a
 favorable sample; a 410/expired resourceVersion fails closed.
@@ -216,3 +262,81 @@ struct level. Go's standard JSON decoder accepts case-insensitive aliases
 `DisallowUnknownFields`; the evaluator rejects those aliases before typed
 decoding. Keys inside declared string maps, such as Kubernetes selectors,
 remain data and are not constrained by the envelope schema.
+
+
+## Offline pinned native archive replay
+
+Read a bounded regular capture file with `replay-service-endpoints` and supply
+its expected lowercase SHA-256 from a separately trusted record, plus the
+independently selected Service identity and healthy configuration.
+
+```bash
+sre-agent replay-service-endpoints \
+  --capture /secure/path/service-endpoints-capture.json \
+  --namespace golden-demo --service checkout-api --uid "$SERVICE_UID" \
+  --expected-target-port 8080 --expected-selector app=checkout-api \
+  --sha256 "$EXPECTED_ARCHIVE_SHA256"
+```
+
+The digest check precedes strict archive decoding and native semantic replay.
+A digest computed from the same untrusted archive alone does not establish
+provenance. A successful receipt is compact and source-only; source
+authentication, causality verification and execution authorization remain false.
+Invalid arguments exit 2. Digest mismatch or invalid source evidence exits 3
+with no success receipt. No live cluster calls or raw evidence output occur.
+
+
+### Golden Incident replay gate (disposable lab)
+
+Both the healthy control and the injected zero-ready fault now freeze the
+native capture, record its local SHA-256, and invoke the offline replay CLI
+before unpacking observer sources. The lab creates the capture, digest and
+compact receipt privately and without overwriting an existing regular file.
+Before the independent Episode evaluator runs, `check_replay.py verify`
+rechecks the archived bytes against the frozen digest and compares the native
+replay receipt to the separate endpoint prediction. All three authority
+flags must remain false. Invalid, missing, oversized or mismatched evidence
+fails closed, including under Python optimization.
+
+Artifacts: `observer-capture.json`, `observer-capture.sha256`,
+`observer-replay.json` and the existing `prediction.json` / `evaluation.json`
+under each scenario directory. The lab-generated pin establishes local byte
+continuity only; it is not a separately authenticated custody record. This
+gate complements, and does not replace, exact-RV admin reconciliation and
+independent fault/recovery evaluation. A development merge is not a live
+Kind proof or a production release approval.
+
+
+### Incident evidence inventory
+
+After the control, fault, negative-input and recovery gates complete, the
+The disposable Kind harness requires `/tmp/go-endpoint-proof` to be
+**absent at startup**. It creates private (0700) proof and scenario directories
+once, before any Kubernetes mutation, and rejects a pre-existing directory,
+file or symlink rather than merging runs or overwriting prior evidence.
+Preserve or relocate the previous proof before retrying in a fresh disposable
+lab; the script never deletes previous incident evidence.
+
+Kind harness writes a create-only `incident-manifest.json` in the proof
+root. The versioned `sre.endpoint-lab-manifest/v1` inventory records 46
+required files (the three phases in both scenarios, observer archive and
+pin, replay receipt, unpacked sources, prediction, episode, evaluation and
+fault-specific evidence/negative cases). Optional preflight diagnostics are
+not inventoried. Each entry records a relative path, exact byte length and
+SHA-256. No raw source bytes are copied into the manifest.
+
+From the repository checkout, after extracting a proof artifact into a trusted,
+quiescent directory, run:
+
+```bash
+python3 demo/go-endpoint/incident_manifest.py verify /path/to/go-endpoint-proof
+```
+
+Verification recomputes the canonical inventory and requires exact manifest
+bytes. Missing, changed, empty, nonregular or oversized required files (16 MiB
+per file), symlinked scenario directories, and mismatched manifests return
+exit 3 with UNKNOWN. It checks local byte continuity, not signatures, provenance,
+semantic correctness, atomic collection, causality or execution authority. The
+operator must retain a trusted manifest separately to detect coordinated
+replacement of both evidence and manifest. A manifest is not an acceptance
+verdict; the existing independent Oracle and CI gates remain mandatory.

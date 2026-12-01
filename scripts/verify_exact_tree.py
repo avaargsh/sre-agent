@@ -9,16 +9,18 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
 
 # Reuse the already-reviewed same-directory staged, fsynced, create-only
 # report publisher. Both entrypoints are executed from scripts/ by CI.
-from verify_ci_evidence_bundle import publish_report
+from verify_ci_evidence_bundle import publish_report, read_regular, validate_go_bundle_receipt
 
 
 def now_utc() -> str:
@@ -54,8 +56,31 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+
+def check_before_go_build(out_dir: Path) -> None:
+    """Refuse all pre-existing output paths, including dangling symlinks."""
+    try:
+        os.lstat(out_dir / "sre-agent")
+    except FileNotFoundError:
+        return
+    raise ValueError("Go binary output path already exists; refusing stale build")
+
+
+def check_after_go_build(path: Path) -> None:
+    """Only a newly emitted, nonempty, executable regular file may be tested."""
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_size == 0
+            or not (info.st_mode & 0o111)):
+        raise ValueError("Go build output must be a nonempty executable regular file")
+
+
+def validate_go_bundle_log(path: Path) -> None:
+    """Read bounded receipt bytes and reuse the offline consumer's contract."""
+    validate_go_bundle_receipt(read_regular(path, 4096, "Go bundle receipt"))
+
+
 def record_command(name: str, argv: list[str], repo: Path,
-                   out_dir: Path, timeout: int) -> dict[str, object]:
+                   out_dir: Path, timeout: int, *, cwd: Path | None = None) -> dict[str, object]:
     log_name = f"{name}.log"
     log_file = out_dir / log_name
     start = time.monotonic()
@@ -73,7 +98,7 @@ def record_command(name: str, argv: list[str], repo: Path,
             descriptor = -1
             try:
                 result = subprocess.run(
-                    argv, cwd=repo, stdout=stream, stderr=subprocess.STDOUT,
+                    argv, cwd=cwd if cwd is not None else repo, stdout=stream, stderr=subprocess.STDOUT,
                     check=False, timeout=timeout,
                 )
                 return_code = result.returncode
@@ -138,16 +163,28 @@ def verify(args: argparse.Namespace) -> int:
         if args.scope == "python":
             commands = [("python-pytest", [sys.executable, "-m", "pytest", "-q"])]
         else:
+            check_before_go_build(out_dir)
             commands = [
                 ("go-race", ["go", "test", "-race", "./..."]),
                 ("go-vet", ["go", "vet", "./..."]),
                 ("go-build", ["go", "build", "-o", str(out_dir / "sre-agent"), "./cmd/sre-agent"]),
-                ("go-bundle-contract", ["go", "run", "./cmd/sre-agent", "verify-bundle", "--scenario", "--file", "benchmarks/scenarios/checkout-latency.json"]),
+                ("go-bundle-contract", [str(out_dir / "sre-agent"), "verify-bundle", "--scenario", "--file", str(repo / "benchmarks/scenarios/checkout-latency.json")]),
             ]
         for name, argv in commands:
-            receipt = record_command(name, argv, repo, out_dir, args.timeout_seconds)
+            receipt = record_command(name, argv, repo, out_dir, args.timeout_seconds,
+                                     cwd=out_dir if name == "go-bundle-contract" else repo)
+            if name == "go-build" and receipt["return_code"] == 0:
+                try:
+                    check_after_go_build(out_dir / "sre-agent")
+                except (OSError, ValueError) as exc:
+                    receipt["error"] = f"invalid Go build output: {exc}"
+            if name == "go-bundle-contract" and receipt["return_code"] == 0:
+                try:
+                    validate_go_bundle_log(out_dir / "go-bundle-contract.log")
+                except (OSError, ValueError, UnicodeError) as exc:
+                    receipt["error"] = f"invalid Go bundle receipt: {exc}"
             result["checks"].append(receipt)
-            if receipt["return_code"] != 0:
+            if receipt["return_code"] != 0 or "error" in receipt:
                 result["status"] = "FAIL"
                 result["reason"] = f"{name} failed, timed out or could not start"
                 code = 1

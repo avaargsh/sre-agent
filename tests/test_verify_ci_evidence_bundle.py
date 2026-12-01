@@ -26,7 +26,7 @@ def scope_steps(scope):
         receipt('go-race', ['go', 'test', '-race', './...']),
         receipt('go-vet', ['go', 'vet', './...']),
         receipt('go-build', ['go', 'build', '-o', '/tmp/sre-exact-go/sre-agent', './cmd/sre-agent']),
-        receipt('go-bundle-contract', ['go', 'run', './cmd/sre-agent', 'verify-bundle', '--scenario', '--file', 'benchmarks/scenarios/checkout-latency.json']),
+        receipt('go-bundle-contract', ['/tmp/sre-exact-go/sre-agent', 'verify-bundle', '--scenario', '--file', '/checkout/benchmarks/scenarios/checkout-latency.json']),
     ]
 
 
@@ -43,6 +43,12 @@ def artifact(root, name, scope, py_version):
     }
     for step in manifest['checks']:
         log = (step['name'] + ' output\n').encode()
+        if step['name'] == 'go-bundle-contract':
+            log = (json.dumps({
+                'status': 'STRUCTURALLY_VALID',
+                'bundle_sha256': '0e252e0f661ee568ddb02a27db3785c225a1b0386e0d697930c03e10298d5ad3',
+                'evidence_count': 2, 'supported_hypotheses': 1,
+            }) + '\n').encode()
         (folder / step['log_path']).write_bytes(log)
         step['log_sha256'] = hashlib.sha256(log).hexdigest()
     (folder / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
@@ -175,3 +181,108 @@ def test_untracked_git_status_is_hold(fixtures):
 def test_log_path_escape_is_hold(fixtures):
     edit(fixtures['go'], lambda d: d['checks'][0].update(log_path='../outside.log'))
     assert_hold(fixtures)
+
+
+def test_built_go_binary_contract_is_consistent(fixtures):
+    edit(fixtures['go'], lambda d: d['checks'][3].update(argv=[
+        d['checks'][2]['argv'][3], 'verify-bundle', '--scenario', '--file',
+        '/checkout/benchmarks/scenarios/checkout-latency.json']))
+    proc, output = invoke(fixtures)
+    assert proc.returncode == 0, proc.stderr
+    assert output['status'] == 'EVIDENCE_CONSISTENT'
+
+
+def test_legacy_go_run_receipt_is_hold(fixtures):
+    edit(fixtures['go'], lambda d: d['checks'][3].update(argv=[
+        'go', 'run', './cmd/sre-agent', 'verify-bundle', '--scenario', '--file',
+        'benchmarks/scenarios/checkout-latency.json']))
+    assert_hold(fixtures)
+
+
+@pytest.mark.parametrize('bad_argv', [
+    ['/other/sre-agent', 'verify-bundle', '--scenario', '--file', '/checkout/benchmarks/scenarios/checkout-latency.json'],
+    ['/tmp/sre-exact-go/sre-agent', 'verify-bundle', '--scenario', '--file', 'benchmarks/scenarios/checkout-latency.json'],
+    ['/tmp/sre-exact-go/sre-agent', 'verify-bundle', '--scenario', '--file', '/checkout/benchmarks/scenarios/other.json'],
+])
+def test_go_smoke_must_use_built_path_and_checkout_fixture(fixtures, bad_argv):
+    edit(fixtures['go'], lambda d: d['checks'][3].update(argv=bad_argv))
+    assert_hold(fixtures)
+
+
+def test_zero_exit_with_error_is_hold(fixtures):
+    edit(fixtures['python311'], lambda d: d['checks'][0].update(error='invalid receipt'))
+    assert_hold(fixtures)
+
+
+@pytest.mark.parametrize('fault', ['empty', 'wrong_digest', 'wrong_status', 'float_count', 'duplicate', 'deep', 'oversized'])
+def test_rehashed_invalid_go_contract_log_is_hold(fixtures, fault):
+    path = fixtures['go'] / 'go-bundle-contract.log'
+    raw = path.read_bytes()
+    if fault == 'empty':
+        raw = b''
+    elif fault == 'wrong_digest':
+        data = json.loads(raw)
+        data['bundle_sha256'] = '0' * 64
+        raw = json.dumps(data).encode()
+    elif fault == 'wrong_status':
+        raw = raw.replace(b'STRUCTURALLY_VALID', b'INVALID')
+    elif fault == 'float_count':
+        raw = raw.replace(b'"evidence_count": 2', b'"evidence_count": 2.0')
+    elif fault == 'duplicate':
+        raw = b'{"status":"STRUCTURALLY_VALID",' + raw[1:]
+    elif fault == 'deep':
+        raw = b'[' * 1500 + b'0' + b']' * 1500
+    elif fault == 'oversized':
+        raw += b' ' * 4096
+    path.write_bytes(raw)
+    edit(fixtures['go'], lambda d: d['checks'][3].update(
+        log_sha256=hashlib.sha256(raw).hexdigest()))
+    assert_hold(fixtures)
+
+
+@pytest.mark.parametrize('mutation', ['grow', 'shrink', 'same_size'])
+def test_ci_reader_rejects_mutation_after_initial_stat(tmp_path, monkeypatch, mutation):
+    import importlib.util
+    import os
+
+    spec = importlib.util.spec_from_file_location('ci_evidence_reader', SCRIPT)
+    checker = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(checker)
+    path = tmp_path / 'evidence.log'
+    original = b'original evidence\n'
+    path.write_bytes(original)
+    real_fstat = os.fstat
+    calls = 0
+
+    def mutate_after_first_stat(fd):
+        nonlocal calls
+        info = real_fstat(fd)
+        calls += 1
+        if calls == 1:
+            if mutation == 'grow':
+                path.write_bytes(original + b'changed')
+            elif mutation == 'shrink':
+                path.write_bytes(original[:-1])
+            else:
+                path.write_bytes(b'X' * len(original))
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+        return info
+
+    monkeypatch.setattr(checker.os, 'fstat', mutate_after_first_stat)
+    with pytest.raises(ValueError, match='changed during read'):
+        checker.read_regular(path, 1024, 'log')
+    assert calls >= 2
+
+
+def test_ci_reader_accepts_unchanged_empty_log(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location('ci_evidence_reader', SCRIPT)
+    checker = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(checker)
+    path = tmp_path / 'empty.log'
+    path.touch()
+    # Successful go vet/build commands may legitimately produce no stdout.
+    assert checker.read_regular(path, 1024, 'log') == b''
