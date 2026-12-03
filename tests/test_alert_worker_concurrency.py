@@ -14,6 +14,7 @@ import pytest
 DEMO = Path(__file__).resolve().parents[1] / 'demo/go-observe'
 sys.path.insert(0, str(DEMO))
 import alert_webhook
+from alert_status import inspect
 sys.path.remove(str(DEMO))
 
 
@@ -59,6 +60,7 @@ else: sys.exit(2)
     delivery = spool / ('delivery-' + key)
     dest = results / delivery.name
     claim = results / ('.claim-' + key)
+    assert inspect(delivery, results) == ('PENDING', key)
     args = [sys.executable, str(DEMO / 'alert_worker.py'), '--delivery', str(delivery), '--results', str(results),
             '--native-cli', str(binary), '--rca-cli', str(binary), '--cluster', 'lab',
             '--namespace', 'demo', '--deployment', 'checkout', '--kube-api', 'http://127.0.0.1:1',
@@ -71,6 +73,7 @@ else: sys.exit(2)
             assert first.poll() is None and time.monotonic() < deadline
             time.sleep(.02)
         assert claim.is_dir() and not dest.exists()
+        assert inspect(delivery, results) == ('HOLD', key)
         second = subprocess.run(args, capture_output=True, timeout=10)
         assert second.returncode == 3 and not second.stdout
         assert calls.read_text() == 'investigate\n' and not dest.exists()
@@ -81,9 +84,11 @@ else: sys.exit(2)
         stdout, _ = first.communicate(timeout=10)
         assert first.returncode == (-signal.SIGKILL if interrupted else 3)
         assert not stdout and claim.is_dir() and not dest.exists()
+        assert inspect(delivery, results) == ('HOLD', key)
         retry = subprocess.run(args, capture_output=True, timeout=10)
         assert retry.returncode == 3 and not retry.stdout
         assert calls.read_text() == 'investigate\n'
+        assert inspect(delivery, results) == ('HOLD', key)
         assert (delivery / 'alert.json').read_bytes() == raw
     finally:
         if first.poll() is None:

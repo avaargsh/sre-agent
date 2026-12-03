@@ -10,6 +10,18 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / 'demo/go-observe/alert_worker.py'
 
 
+def assert_status(delivery, results, expected, key):
+    result = subprocess.run([sys.executable, str(SCRIPT.with_name('alert_status.py')),
+                             '--delivery', str(delivery), '--results', str(results)],
+                            capture_output=True, timeout=5)
+    assert result.returncode == (3 if expected == 'UNKNOWN' else 0), result.stderr
+    body = json.loads(result.stdout)
+    assert body['status'] == expected
+    assert body['delivery_sha256'] == (None if expected == 'UNKNOWN' else key)
+    assert all(body[flag] is False for flag in ('retry_authorized', 'source_authenticated',
+               'root_cause_verified', 'recovery_verified', 'execution_authorized'))
+
+
 @pytest.mark.parametrize('fault', [None, 'changed', 'investigate', 'review', 'report'])
 def test_consume(tmp_path, fault):
     spool, results = tmp_path / 'spool', tmp_path / 'results'
@@ -44,6 +56,7 @@ else: sys.exit(2)
             '--native-cli', str(binary), '--rca-cli', str(binary), '--cluster', 'lab',
             '--namespace', 'demo', '--deployment', 'checkout', '--kube-api', 'http://127.0.0.1:1',
             '--prometheus', 'http://127.0.0.1:2', '--query', 'up']
+    assert_status(delivery, results, 'UNKNOWN' if fault == 'changed' else 'PENDING', key)
     run = subprocess.run(args, capture_output=True, timeout=15)
     published = results / ('delivery-' + key)
     if fault is None:
@@ -52,8 +65,14 @@ else: sys.exit(2)
         assert receipt['status'] == 'REVIEWED' and receipt['execution_authorized'] is False
         assert receipt['files']['rca.json'] == sha((published / 'rca.json').read_bytes())
         assert (published / 'alert.json').read_bytes() == raw
+        assert_status(delivery, results, 'REVIEWED', key)
         assert subprocess.run(args, capture_output=True, timeout=15).returncode == 3
+        assert_status(delivery, results, 'REVIEWED', key)
+        # A real worker result must no longer be REVIEWED after corruption.
+        (published / 'rca.json').write_bytes(b'changed')
+        assert_status(delivery, results, 'UNKNOWN', key)
     else:
         assert run.returncode == 3 and not run.stdout and not published.exists()
         if fault != 'changed':
             assert (results / ('.claim-' + key)).is_dir()
+        assert_status(delivery, results, 'UNKNOWN' if fault == 'changed' else 'HOLD', key)
