@@ -16,6 +16,9 @@ jobs:
   go-contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      preview_sha256: ${{ steps.preview.outputs.archive_sha256 }}
+      preview_receipt_sha256: ${{ steps.preview.outputs.receipt_sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
@@ -219,14 +222,28 @@ jobs:
           path: ${{ runner.temp }}/sre-episode-proof/
           if-no-files-found: error
       - name: Build and install smoke-test Linux amd64 readonly preview
+        id: preview
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install 'hatchling>=1.25'
-          python -m pytest -v tests/test_readonly_preview.py tests/test_readonly_preview_v3.py
+          python -m pytest -v tests/test_readonly_preview.py tests/test_readonly_preview_v3.py tests/test_readonly_preview_smoke.py
           python scripts/readonly_preview.py build \
             --repo . --expected-sha "${{ github.sha }}" \
             --out "$RUNNER_TEMP/sre-readonly-preview" | tee "$RUNNER_TEMP/sre-exact-go/readonly-preview.log"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, json, os, re
+          from pathlib import Path
+          raw = (Path(os.environ["RUNNER_TEMP"]) / "sre-readonly-preview/verification.json").read_bytes()
+          receipt = json.loads(raw)
+          assert receipt["source_commit"] == os.environ["GITHUB_SHA"]
+          assert receipt["schema_version"] == "sre.readonly-preview-smoke/v4"
+          assert receipt["status"] == "PASS" and receipt["production_eligible"] is False
+          pin = receipt["archive_sha256"]
+          assert re.fullmatch(r"[0-9a-f]{64}", pin)
+          print("archive_sha256=" + pin)
+          print("receipt_sha256=" + hashlib.sha256(raw).hexdigest())
+          PY
       - name: Upload tested readonly preview (synthetic only)
         uses: actions/upload-artifact@v4
         with:
@@ -242,3 +259,60 @@ jobs:
             ${{ runner.temp }}/sre-exact-go/manifest.json
             ${{ runner.temp }}/sre-exact-go/*.log
           if-no-files-found: warn
+
+  preview-artifact-recheck:
+    needs: go-contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sre-readonly-preview-${{ github.sha }}-linux-amd64
+          path: "${{ runner.temp }}/downloaded-preview"
+      - name: Verify downloaded archive with upstream pins and fresh offline smoke
+        shell: bash
+        env:
+          ARCHIVE_PIN: ${{ needs.go-contracts.outputs.preview_sha256 }}
+          RECEIPT_PIN: ${{ needs.go-contracts.outputs.preview_receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "downloaded-preview"
+          sha = os.environ["GITHUB_SHA"]
+          pin, receipt_pin = os.environ["ARCHIVE_PIN"], os.environ["RECEIPT_PIN"]
+          assert all(re.fullmatch(r"[0-9a-f]{64}", p) for p in (pin, receipt_pin))
+          name = f"sre-agent-readonly-preview-{sha[:12]}-linux-amd64.tar.gz"
+          assert set(p.name for p in root.iterdir()) == {name, name + ".sha256", "verification.json"}
+          assert all(p.is_file() and not p.is_symlink() for p in root.iterdir())
+          raw = (root / "verification.json").read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == receipt_pin
+          receipt = json.loads(raw)
+          assert receipt["archive"] == name and receipt["archive_sha256"] == pin
+          assert receipt["source_commit"] == sha and receipt["schema_version"] == "sre.readonly-preview-smoke/v4"
+          assert receipt["status"] == "PASS" and receipt["production_eligible"] is False
+          assert (root / (name + ".sha256")).read_bytes() == (pin + "  " + name + "\n").encode("ascii")
+          PY
+          archive="$RUNNER_TEMP/downloaded-preview/sre-agent-readonly-preview-${GITHUB_SHA:0:12}-linux-amd64.tar.gz"
+          python scripts/readonly_preview.py verify --archive "$archive" --sha256 "$ARCHIVE_PIN" \
+            --expected-sha "$GITHUB_SHA" --smoke > "$RUNNER_TEMP/preview-download-review.json"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          receipt = json.loads((root / "downloaded-preview/verification.json").read_bytes())
+          replay = json.loads((root / "preview-download-review.json").read_bytes())
+          receipt.pop("schema_version")
+          receipt.pop("archive")
+          assert json.dumps(replay, sort_keys=True) == json.dumps(receipt, sort_keys=True), "download smoke mismatch"
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-readonly-preview-download-review-${{ github.sha }}
+          path: "${{ runner.temp }}/preview-download-review.json"
+          if-no-files-found: error

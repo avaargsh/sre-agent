@@ -97,3 +97,16 @@ independently pinned Event manifest and the reviewed local Worker result.
 The added smoke check checks entrypoint availability, not a live event
 capture, successful full parent replay, event freshness, or a causal verdict.
 Schema v4 also verifies the native synthetic Event projection and omits its message; it packages the optional standalone Event reader but never applies the role. Historical v2 and v3 archives are unchanged.
+
+## Hosted download acceptance
+
+The preview build job publishes the archive SHA-256 and build-receipt
+SHA-256 as separate job outputs. A dependent job downloads the exact
+revision artifact into a fresh runner, checks its three-file inventory
+and receipt against these upstream pins, validates the archive using the
+source-tree verifier, creates a new offline virtual environment and
+re-runs the complete synthetic smoke. The replay receipt must match the
+original smoke result (excluding build-only envelope fields). The
+separate review artifact records the result. These same-workflow pins
+are transport/integrity checks, not an external issuer signature,
+independent fault oracle or production approval.
