@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 MAX_ALERT = 1 << 20
 MAX_PLAN = 16 << 10  # matches the native VerifyPlan limit
+MAX_RESOLUTION_DELIVERIES = 128
 
 
 def private_dir(path):
@@ -92,12 +93,7 @@ def admit(spool, native, raw, target):
                       'execution_authorized': False}
 
 
-def admit_resolution(delivery, journal, native, raw, target):
-    # The operator pins one previously admitted delivery. Never infer an
-    # active episode from a group key, scan the spool, or release a claim.
-    from alert_resolution import members
-    from alert_resolution_journal import record, write
-
+def read_delivery(delivery):
     if not private_dir(delivery) or set(p.name for p in delivery.iterdir()) != {'alert.json', 'plan.json'}:
         raise ValueError('invalid selected delivery')
     firing = read_private(delivery / 'alert.json', MAX_ALERT)
@@ -106,6 +102,39 @@ def admit_resolution(delivery, journal, native, raw, target):
     key = hashlib.sha256((digest + ':' + hashlib.sha256(plan).hexdigest()).encode('ascii')).hexdigest()
     if delivery.name != 'delivery-' + key:
         raise ValueError('selected delivery changed')
+    return firing, plan
+
+
+def find_resolution_delivery(spool, raw, target):
+    """Find a unique historical match, never assert that it is active."""
+    from alert_resolution import members
+
+    scope = dict(zip(('cluster', 'namespace', 'deployment'), target))
+    try:
+        wanted = members(raw, scope, 'resolved')
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return None
+    if not private_dir(spool):
+        raise ValueError('invalid spool')
+    selected = None
+    for count, delivery in enumerate(spool.iterdir(), 1):
+        if count > MAX_RESOLUTION_DELIVERIES or not re.fullmatch(r'delivery-[0-9a-f]{64}', delivery.name):
+            raise ValueError('unreviewable firing inventory')
+        firing, _ = read_delivery(delivery)
+        if members(firing, scope, 'firing') == wanted:
+            if selected is not None:
+                raise ValueError('ambiguous firing association')
+            selected = delivery
+    return selected
+
+
+def admit_resolution(delivery, journal, native, raw, target):
+    # The caller selects one existing delivery. Never release a claim or
+    # interpret association as a verified service recovery.
+    from alert_resolution import members
+    from alert_resolution_journal import record, write
+
+    firing, plan = read_delivery(delivery)
     scope = dict(zip(('cluster', 'namespace', 'deployment'), target))
     # A nonmatching notification is a permanent admission rejection. Storage,
     # plan replay and journal errors remain retryable HTTP 503, not closure.
@@ -169,9 +198,12 @@ def make_server(port, spool, native, token, cluster, namespace, deployment, *, p
             or not re.fullmatch(r'[!-~]{1,4096}', token) or not all((cluster, namespace, deployment))):
         raise ValueError('invalid receiver configuration')
     if resolution is not None:
-        delivery, journal = (Path(path).absolute() for path in resolution)
-        if (delivery.parent != spool or not re.fullmatch(r'delivery-[0-9a-f]{64}', delivery.name)
-                or not private_dir(delivery) or not private_dir(journal)
+        delivery, journal = resolution
+        delivery = Path(delivery).absolute() if delivery is not None else None
+        journal = Path(journal).absolute()
+        if ((delivery is not None and (delivery.parent != spool
+                or not re.fullmatch(r'delivery-[0-9a-f]{64}', delivery.name) or not private_dir(delivery)))
+                or not private_dir(journal)
                 or journal.resolve().is_relative_to(spool.resolve())
                 or spool.resolve().is_relative_to(journal.resolve())):
             raise ValueError('invalid resolution configuration')
@@ -226,10 +258,26 @@ def make_server(port, spool, native, token, cluster, namespace, deployment, *, p
                         status = decode(raw).get('status')
                     except (ValueError, TypeError, AttributeError, RecursionError):
                         return reject(422)
+                target = (cluster, namespace, deployment)
                 if status == 'resolved':
-                    code, body = admit_resolution(*resolution, native, raw, (cluster, namespace, deployment))
+                    delivery, journal = resolution
+                    automatic = delivery is None
+                    if automatic:
+                        delivery = find_resolution_delivery(spool, raw, target)
+                        if delivery is None:
+                            return reject(422)
+                    code, body = admit_resolution(delivery, journal, native, raw, target)
+                    if automatic and code in (200, 202):
+                        body['matched_delivery_sha256'] = delivery.name.removeprefix('delivery-')
                 else:
-                    code, body = admit(spool, native, raw, (cluster, namespace, deployment))
+                    if resolution is not None and resolution[0] is None:
+                        # A dedicated automatic spool admits only complete all-firing groups.
+                        from alert_resolution import members
+                        try:
+                            members(raw, dict(zip(('cluster', 'namespace', 'deployment'), target)), 'firing')
+                        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+                            return reject(422)
+                    code, body = admit(spool, native, raw, target)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError, subprocess.TimeoutExpired):
                 return reject(503)
             # This is a statement about this live transport only. Frozen
@@ -255,9 +303,13 @@ def main():
     parser.add_argument('--tls-client-sha256', help='pinned SHA-256 of client leaf DER')
     parser.add_argument('--resolution-delivery', type=Path, help='operator-selected existing firing delivery directory')
     parser.add_argument('--resolution-journal', type=Path, help='separate private resolution journal')
+    parser.add_argument('--resolution-auto', action='store_true', help='find unique complete historical firing match')
     args = parser.parse_args()
     resolution = (args.resolution_delivery, args.resolution_journal)
-    if any(value is not None for value in resolution) and not all(resolution):
+    if args.resolution_auto:
+        if args.resolution_delivery is not None or args.resolution_journal is None:
+            parser.error('automatic resolution requires journal and no pinned delivery')
+    elif any(value is not None for value in resolution) and not all(resolution):
         parser.error('both resolution options are required together')
     tls_args = (args.tls_cert_file, args.tls_key_file, args.tls_client_ca_file, args.tls_client_sha256)
     if any(value is not None for value in tls_args) and not all(tls_args):
@@ -271,7 +323,7 @@ def main():
     token = read_private(args.token_file, 4097).decode('ascii').rstrip('\n')
     with make_server(args.port, args.spool, args.native_cli, token, args.cluster,
                      args.namespace, args.deployment, policy=policy,
-                     resolution=resolution if all(resolution) else None) as server:
+                     resolution=resolution if args.resolution_auto or all(resolution) else None) as server:
         print(json.dumps({'status': 'LISTENING', 'host': '127.0.0.1',
                           'port': server.server_port, 'mutual_tls': policy is not None}), flush=True)
         server.serve_forever()

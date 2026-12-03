@@ -46,7 +46,7 @@ jobs:
           "$RUNNER_TEMP/sre-alert-venv/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/sre-alert-wheel/*.whl
           SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
           SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
-            python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_status.py tests/test_alert_rca_binding.py tests/test_alert_resolution.py tests/test_alert_resolution_journal.py tests/test_alert_resolution_webhook.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
+            python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_status.py tests/test_alert_rca_binding.py tests/test_alert_resolution.py tests/test_alert_resolution_journal.py tests/test_alert_resolution_webhook.py tests/test_alert_resolution_lookup.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
               -k 'not real_alertmanager' | tee "$RUNNER_TEMP/sre-exact-go/alert-webhook.log"
       - name: Fetch checksum-pinned real Prometheus and Alertmanager release binaries
         shell: bash
