@@ -15,6 +15,8 @@ on:
       - "internal/**"
       - "cmd/sre-agent/**"
       - "go.mod"
+      - "src/agentic_aiops/**"
+      - "pyproject.toml"
       - "demo/go-endpoint/**"
       - ".github/workflows/go-endpoint-kind.yml"
 
@@ -24,7 +26,7 @@ permissions:
 jobs:
   endpoint-evidence:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: Confirm exact event commit before live proof
@@ -40,7 +42,7 @@ jobs:
       - uses: helm/kind-action@v1.12.0
         with:
           cluster_name: golden-endpoint
-      - name: Run real EndpointSlice no-ready and healthy-control incidents
+      - name: Run real EndpointSlice healthy-control, scale-zero and readiness incidents
         run: bash demo/go-endpoint/run-kind.sh
       - name: Preserve original fault and recovery evidence
         if: always()
@@ -55,7 +57,7 @@ jobs:
   artifact-roundtrip:
     needs: endpoint-evidence
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Pin verifier to the proof-producing commit
@@ -74,3 +76,32 @@ jobs:
           set -euo pipefail
           test -f "$RUNNER_TEMP/endpoint-proof/incident-manifest.json"
           python3 demo/go-endpoint/incident_manifest.py verify "$RUNNER_TEMP/endpoint-proof"
+          python3 demo/go-endpoint/readiness_witness.py verify "$RUNNER_TEMP/endpoint-proof/readiness"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build exact native CLI and install wheel for downloaded proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -o "$RUNNER_TEMP/sre-endpoint-replay" ./cmd/sre-agent
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/endpoint-wheel" .
+          python -m venv "$RUNNER_TEMP/endpoint-venv"
+          "$RUNNER_TEMP/endpoint-venv/bin/python" -m pip install --no-deps --no-index "$RUNNER_TEMP"/endpoint-wheel/*.whl
+      - name: Re-render downloaded captures to pinned JSON and printable RCA
+        run: |
+          python demo/go-endpoint/render_lab_rca.py \
+            --proof "$RUNNER_TEMP/endpoint-proof" \
+            --out "$RUNNER_TEMP/endpoint-rca" \
+            --cli "$RUNNER_TEMP/endpoint-venv/bin/agentic-aiops" \
+            --native-cli "$RUNNER_TEMP/sre-endpoint-replay"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+      - name: Upload separate RCA reports and binding receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-endpoint-rca-${{ github.sha }}
+          path: ${{ runner.temp }}/endpoint-rca/
+          if-no-files-found: error

@@ -20,6 +20,20 @@ a backend crash, downscale, readiness failure, failed rollout, lack of eligible
 Pods, or EndpointSlice-controller fault. Accordingly, the model-independent
 baseline uses **NO_READY_ENDPOINTS_OBSERVED**, not BACKEND_DOWN_CONFIRMED.
 
+## Readiness-only lab incident (candidate)
+
+The same disposable-Kind harness now includes a third phase sequence. It
+installs a lab-only readiness probe that checks the normal in-Pod health
+endpoint and a sentinel file. The test admin creates the sentinel in the
+two existing checkout containers, waits for zero ready endpoints and failed
+Service HTTP probes, then clears it and verifies recovery. An independent
+admin-side witness requires two desired/running replicas throughout, stable
+Deployment generation and Pod/ReplicaSet/container identities, unchanged
+restart counts, explicit Ready conditions, and successful direct in-Pod
+health checks and the expected sentinel state before/during/after. The observer still only reads Service and
+EndpointSlice resources and returns `NO_READY_ENDPOINTS_OBSERVED`, not a
+root-cause claim. No live execution is established by this source change.
+
 ## Read-only commands
 
 \`sre-agent diagnose-endpoints\` consumes frozen Kubernetes Service and
@@ -310,7 +324,7 @@ Kind proof or a production release approval.
 ### Incident evidence inventory
 
 After the control, fault, negative-input and recovery gates complete, the
-The disposable Kind harness requires `/tmp/go-endpoint-proof` to be
+kind harness freezes the proof inventory. The disposable Kind harness requires `/tmp/go-endpoint-proof` to be
 **absent at startup**. It creates private (0700) proof and scenario directories
 once, before any Kubernetes mutation, and rejects a pre-existing directory,
 file or symlink rather than merging runs or overwriting prior evidence.
@@ -318,11 +332,11 @@ Preserve or relocate the previous proof before retrying in a fresh disposable
 lab; the script never deletes previous incident evidence.
 
 Kind harness writes a create-only `incident-manifest.json` in the proof
-root. The versioned `sre.endpoint-lab-manifest/v1` inventory records 46
-required files (the three phases in both scenarios, observer archive and
-pin, replay receipt, unpacked sources, prediction, episode, evaluation and
-fault-specific evidence/negative cases). Optional preflight diagnostics are
-not inventoried. Each entry records a relative path, exact byte length and
+root. The versioned `sre.endpoint-lab-manifest/v2` inventory requires all three
+scenarios, including actual preflight Service/EndpointSlice pairs, the
+readiness-only Deployment/Pod/direct-health witness and the existing
+observer, replay, Oracle and negative-input evidence. Historical v1 proofs
+must use their producing revision for verification. Each entry records a relative path, exact byte length and
 SHA-256. No raw source bytes are copied into the manifest.
 
 From the repository checkout, after extracting a proof artifact into a trusted,
@@ -330,6 +344,7 @@ quiescent directory, run:
 
 ```bash
 python3 demo/go-endpoint/incident_manifest.py verify /path/to/go-endpoint-proof
+python3 demo/go-endpoint/readiness_witness.py verify /path/to/go-endpoint-proof/readiness
 ```
 
 Verification recomputes the canonical inventory and requires exact manifest
@@ -340,3 +355,34 @@ semantic correctness, atomic collection, causality or execution authority. The
 operator must retain a trusted manifest separately to detect coordinated
 replacement of both evidence and manifest. A manifest is not an acceptance
 verdict; the existing independent Oracle and CI gates remain mandatory.
+
+## Downloaded evidence → printable RCA (integration candidate)
+
+The artifact-roundtrip job verifies the downloaded v2 inventory and the
+readiness witness before it builds the exact producer revision and installs
+a non-editable Python wheel. It then runs:
+
+```bash
+python demo/go-endpoint/render_lab_rca.py \
+  --proof /absolute/downloaded-proof \
+  --out /absolute/new-report-directory \
+  --cli /absolute/venv/bin/agentic-aiops \
+  --native-cli /absolute/sre-agent
+```
+
+The new output directory must be outside the proof. Each of the control,
+scale-zero (`no-ready`) and readiness captures is copied into a private
+snapshot, checked against the lab manifest and archived replay/prediction,
+and replayed with the installed CLI. The lab uses its fixed target/selector/
+port plus the stable Service UID from the three test-admin Service snapshots;
+the local archive pin gives byte continuity, not independent provenance.
+Both report formats must bind the capture and replay receipt. The final
+`rca-receipt.json` records the manifest, capture, replay and report digests.
+A mismatch in any case produces no successful report receipt; the original
+proof directory is never modified.
+
+The separate `go-endpoint-rca-<event-sha>` artifact contains three Markdown
+reports, three JSON reports and the binding receipt, only after all checks pass.
+The reports remain **UNKNOWN root cause**, with execution, recovery and
+production eligibility unverified. This integration step does not replace the
+independent lab Oracle or prove that a live Kind run has taken place.

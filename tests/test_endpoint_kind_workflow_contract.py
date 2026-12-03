@@ -23,3 +23,24 @@ def test_endpoint_kind_upload_requires_artifact_and_reverifies_download():
     assert 'test "$(git rev-parse HEAD)" = "${{ github.sha }}"' in text
     assert 'test -f "$RUNNER_TEMP/endpoint-proof/incident-manifest.json"' in text
     assert 'python3 demo/go-endpoint/incident_manifest.py verify "$RUNNER_TEMP/endpoint-proof"' in text
+
+
+def test_endpoint_kind_reverifies_readiness_witness_after_download():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert 'python3 demo/go-endpoint/readiness_witness.py verify "$RUNNER_TEMP/endpoint-proof/readiness"' in text
+
+
+def test_downloaded_proof_to_installed_native_rca():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    verify = 'python3 demo/go-endpoint/readiness_witness.py verify "$RUNNER_TEMP/endpoint-proof/readiness"'
+    install = 'python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/endpoint-wheel" .'
+    replay = 'python demo/go-endpoint/render_lab_rca.py'
+    upload = 'name: go-endpoint-rca-${{ github.sha }}'
+    assert text.index(verify) < text.index(install) < text.index(replay) < text.index(upload)
+    assert 'go build -o "$RUNNER_TEMP/sre-endpoint-replay" ./cmd/sre-agent' in text
+    assert '--cli "$RUNNER_TEMP/endpoint-venv/bin/agentic-aiops"' in text
+    assert '--native-cli "$RUNNER_TEMP/sre-endpoint-replay"' in text
+    assert '--proof "$RUNNER_TEMP/endpoint-proof"' in text
+    assert '--out "$RUNNER_TEMP/endpoint-rca"' in text
+    assert '      - "src/agentic_aiops/**"' in text
+    assert '      - "pyproject.toml"' in text
