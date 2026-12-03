@@ -114,16 +114,49 @@ fixtures with its own three reads and rejects repeat consumption.
 SRE_ALERT_WEBHOOK_CLI=/tmp/sre-agent SRE_ALERT_RCA_CLI=/secure/venv/bin/agentic-aiops \
   python -m pytest -v \
   tests/test_alert_webhook.py tests/test_alert_webhook_native.py -k 'not real_alertmanager'
-# Separate Linux/Docker lab: genuine Alertmanager sends the webhook, but the
-# alert submitted via its API is still synthetic.
-SRE_ALERT_WEBHOOK_CLI=/tmp/sre-agent SRE_ALERTMANAGER_IMAGE=prom/alertmanager:v0.28.1 \
+# Real producer lab, no container required (Linux/amd64).
+# Use release binaries checked against the archive SHA-256 values in go.yml.
+SRE_ALERT_WEBHOOK_CLI=/tmp/sre-agent \
+SRE_ALERT_RCA_CLI=/secure/venv/bin/agentic-aiops \
+SRE_ALERTMANAGER_BIN=/secure/alertmanager-0.28.1/alertmanager \
+SRE_PROMETHEUS_BIN=/secure/prometheus-3.5.0/prometheus \
+SRE_ALERT_REAL_PROOF=/tmp/sre-real-producer-proof \
   python -m pytest -v tests/test_alert_webhook_native.py -k real_alertmanager
 ```
 
 The Go contract workflow requires both checks on its exact event commit.
-The separate disposable Alertmanager check uses host networking with a
-loopback-only API on port 19093; only the test client credential is mounted.
-It is not a production deployment or actual Kubernetes incident. The
-receiver has a socket inactivity timeout, not a hard total request deadline,
-and the single worker can be delayed by a slow client. Production exposure
-and lifecycle orchestration remain out of scope.
+It downloads the Prometheus 3.5.0 and Alertmanager 0.28.1 Linux/amd64 archives,
+checks their pinned SHA-256 values before extracting only the binaries, and
+runs them as disposable loopback processes. This lab does **not** POST a
+synthetic alert into Alertmanager. A controlled local metrics endpoint
+changes from HTTP 200 to 503; actual Prometheus scrapes observe `up=0`,
+the alert rule enters firing, and actual Alertmanager sends the v4 webhook
+over pinned mutual TLS. An explicitly invoked worker consumes the frozen
+delivery, uses real Prometheus query data (two Kubernetes GETs still use
+synthetic HTTP fixtures), and publishes a structurally reviewed RCA receipt.
+Repeat consumption performs no additional Kubernetes requests. The test
+then restores HTTP 200, requires `up=1` and waits for both Prometheus and
+Alertmanager to leave firing/active state. No resolved notification is
+admitted by the receiver.
+
+The optional new proof directory contains original live query and alert API
+response bytes, the worker artifacts and an SHA-256 file inventory bound to
+the source commit and used binaries. It contains no private keys or tokens.
+The CI artifact includes the exact used native verifier binary separately
+from the proof directory. Restore private directory mode (0700) and the
+executable bit (0700) after downloading the artifact.
+Run the offline verifier with the exact native CLI and independently
+expected commit:
+
+```bash
+python demo/go-observe/verify_real_producer_proof.py \
+  --proof /tmp/sre-real-producer-proof --native-cli /tmp/sre-agent \
+  --expected-sha "$(git rev-parse HEAD)"
+```
+
+The proof is self-hashed lab evidence, not signed provenance. This is actual
+Prometheus/Alertmanager and a **local scrape failure/recovery**, not a real
+Kubernetes scale-zero or readiness fault, a verified production RCA or
+authorization. The receiver has a socket inactivity timeout, not a hard
+total request deadline, and the single worker can be delayed by a slow
+client. Production exposure and lifecycle orchestration remain out of scope.

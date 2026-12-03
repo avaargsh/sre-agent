@@ -48,14 +48,46 @@ jobs:
           SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
             python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
               -k 'not real_alertmanager' | tee "$RUNNER_TEMP/sre-exact-go/alert-webhook.log"
-      - name: Exercise a real Alertmanager webhook over pinned mTLS (synthetic alert)
+      - name: Fetch checksum-pinned real Prometheus and Alertmanager release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/sre-producers"
+          cd "$RUNNER_TEMP/sre-producers"
+          curl --fail --location --retry 3 --max-time 180 --output alertmanager-0.28.1.linux-amd64.tar.gz \
+            https://github.com/prometheus/alertmanager/releases/download/v0.28.1/alertmanager-0.28.1.linux-amd64.tar.gz
+          curl --fail --location --retry 3 --max-time 180 --output prometheus-3.5.0.linux-amd64.tar.gz \
+            https://github.com/prometheus/prometheus/releases/download/v3.5.0/prometheus-3.5.0.linux-amd64.tar.gz
+          printf '%s  %s\n' \
+            5ac7ab5e4b8ee5ce4d8fb0988f9cb275efcc3f181b4b408179fafee121693311 alertmanager-0.28.1.linux-amd64.tar.gz \
+            e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a prometheus-3.5.0.linux-amd64.tar.gz \
+            | sha256sum -c -
+          tar -xzf alertmanager-0.28.1.linux-amd64.tar.gz alertmanager-0.28.1.linux-amd64/alertmanager
+          tar -xzf prometheus-3.5.0.linux-amd64.tar.gz prometheus-3.5.0.linux-amd64/prometheus
+      - name: Real scrape fault, Prometheus rule, Alertmanager mTLS webhook, worker RCA and recovery
         shell: bash
         run: |
           set -euo pipefail
           SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
-          SRE_ALERTMANAGER_IMAGE=prom/alertmanager:v0.28.1 \
+          SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
+          SRE_ALERTMANAGER_BIN="$RUNNER_TEMP/sre-producers/alertmanager-0.28.1.linux-amd64/alertmanager" \
+          SRE_PROMETHEUS_BIN="$RUNNER_TEMP/sre-producers/prometheus-3.5.0.linux-amd64/prometheus" \
+          SRE_ALERT_REAL_PROOF="$RUNNER_TEMP/sre-real-producer-proof" \
             python -m pytest -v tests/test_alert_webhook_native.py -k real_alertmanager \
               | tee "$RUNNER_TEMP/sre-exact-go/alertmanager-producer.log"
+          test -f "$RUNNER_TEMP/sre-real-producer-proof/manifest.json"
+          python demo/go-observe/verify_real_producer_proof.py \
+            --proof "$RUNNER_TEMP/sre-real-producer-proof" \
+            --native-cli "$RUNNER_TEMP/sre-exact-go/sre-agent" \
+            --expected-sha "${{ github.sha }}" | tee "$RUNNER_TEMP/sre-exact-go/real-producer-review.log"
+      - name: Upload real producer lab evidence (local scrape target; Kubernetes fixture)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-real-producer-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/sre-real-producer-proof/
+            ${{ runner.temp }}/sre-exact-go/sre-agent
+          if-no-files-found: error
       - name: Build and install smoke-test Linux amd64 readonly preview
         shell: bash
         run: |

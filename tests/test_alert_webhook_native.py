@@ -1,8 +1,9 @@
-"""Opt-in exact native CLI + receiver process + real TLS and HTTP fixtures.
+"""Opt-in native CLI, receiver subprocess, and TLS/HTTP acceptance.
 
-No actual Alertmanager producer or Kubernetes cluster is simulated as live.
+The real-producer test uses actual Prometheus and Alertmanager processes,
+a controlled local scrape target, and synthetic Kubernetes API fixtures.
 """
-from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -11,11 +12,13 @@ import os
 from pathlib import Path
 import selectors
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlencode
 
 import pytest
 
@@ -24,7 +27,8 @@ NATIVE = os.environ.get("SRE_ALERT_WEBHOOK_CLI")
 pytestmark = pytest.mark.skipif(not NATIVE, reason="requires exact built Go CLI")
 TARGET = ["--cluster", "lab-a", "--namespace", "golden-demo", "--deployment", "checkout-api"]
 QUERY = "max(checkout_request_latency_seconds)"
-ALERTMANAGER_IMAGE = os.environ.get("SRE_ALERTMANAGER_IMAGE")
+ALERTMANAGER = os.environ.get("SRE_ALERTMANAGER_BIN")
+PROMETHEUS = os.environ.get("SRE_PROMETHEUS_BIN")
 RCA_CLI = os.environ.get("SRE_ALERT_RCA_CLI")
 RAW = b'''{
  "version":"4","status":"firing","groupKey":"g1",
@@ -291,95 +295,320 @@ def test_native_mtls_spool_to_worker_rca(receiver, tmp_path, sources):
     assert rejected.returncode == 3 and not rejected.stdout and len(reads) == 3
 
 
-@pytest.mark.skipif(not ALERTMANAGER_IMAGE, reason="requires disposable real Alertmanager image")
-def test_real_alertmanager_to_native_spool(receiver, tmp_path):
-    """Genuine Alertmanager sends its webhook; the submitted alert is synthetic."""
-    port, spool, root = receiver
-    config = tmp_path / "alertmanager-config"
-    config.mkdir(mode=0o700)
+def free_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def http_get(port, path):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def wait_for(description, check, timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            result = check()
+            if result is not None:
+                return result
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(0.25)
+    pytest.fail(f"timed out waiting for {description}")
+
+
+def wait_json(port, path, predicate):
+    def check():
+        code, raw = http_get(port, path)
+        if code == 200 and predicate(json.loads(raw)):
+            return raw
+        return None
+    return wait_for(path, check)
+
+
+@contextmanager
+def real_process(binary, args, log, port):
+    with log.open("wb") as stream:
+        with subprocess.Popen([str(Path(binary).resolve()), *args], stdout=stream, stderr=subprocess.STDOUT) as process:
+            try:
+                def ready():
+                    if process.poll() is not None:
+                        pytest.fail(f"{Path(binary).name} exited before readiness: {process.returncode}")
+                    return True if http_get(port, "/-/ready")[0] == 200 else None
+                wait_for(f"{Path(binary).name} ready", ready)
+                yield
+                assert process.poll() is None
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                # Local disposable logs, no credentials or production targets.
+                print(log.name, log.read_bytes()[-8000:].decode("utf-8", errors="replace"))
+
+
+@pytest.fixture
+def scrape_target():
+    failed = threading.Event()
+
+    class Target(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if self.path != "/metrics":
+                self.send_error(404)
+                return
+            if failed.is_set():
+                self.send_error(503)
+                return
+            body = b"# TYPE checkout_healthy gauge\ncheckout_healthy 1\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Target) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server.server_port, failed
+        finally:
+            server.shutdown()
+            worker.join(5)
+
+
+def file_hash(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write_producer_proof(path, files, *, delivery_sha, http_statuses):
+    """Publish only after complete live producer, fault, RCA and recovery checks."""
+    path = Path(path)
+    # The directory is an operator-owned, new output path. No overwrite, no
+    # credential material. A manifest is the completion marker.
+    path.mkdir(mode=0o700)
+    hashes = {}
+    for name, raw in sorted(files.items()):
+        with (path / name).open("xb") as stream:
+            stream.write(raw)
+        hashes[name] = hashlib.sha256(raw).hexdigest()
+    receipt = {
+        "schema_version": "sre.real-producer-lab/v1",
+        "status": "PASS",
+        "fault": "local scrape target HTTP 503",
+        "http_statuses": http_statuses,
+        "prometheus_up": [1, 0, 1],
+        "delivery_sha256": delivery_sha,
+        "git_sha": subprocess.check_output(["git", "-C", str(SCRIPT.parents[2]), "rev-parse", "HEAD"], text=True).strip(),
+        "binaries": {
+            "alertmanager": {"sha256": file_hash(ALERTMANAGER), "version": subprocess.check_output([ALERTMANAGER, "--version"], stderr=subprocess.STDOUT, text=True).strip()},
+            "prometheus": {"sha256": file_hash(PROMETHEUS), "version": subprocess.check_output([PROMETHEUS, "--version"], stderr=subprocess.STDOUT, text=True).strip()},
+            "native_cli": {"sha256": file_hash(NATIVE)},
+        },
+        "real_alertmanager": True,
+        "real_prometheus": True,
+        "synthetic_kubernetes": True,
+        "source_authenticated": False,
+        "root_cause_verified": False,
+        "production_recovery_verified": False,
+        "execution_authorized": False,
+        "files": hashes,
+    }
+    with (path / "manifest.json").open("x") as stream:
+        json.dump(receipt, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    print("real producer acceptance:", json.dumps(receipt, sort_keys=True))
+
+
+@pytest.mark.skipif(not (ALERTMANAGER and PROMETHEUS and RCA_CLI), reason="requires real Prometheus/Alertmanager binaries and installed RCA CLI")
+def test_real_alertmanager_prometheus_rule_to_worker_rca(receiver, tmp_path, sources, scrape_target):
+    """No direct /api/v2/alerts injection: a real scrape failure fires a rule."""
+    webhook_port, spool, pki = receiver
+    target_port, failed = scrape_target
+    kube_url, kube_reads = sources
+    am_port, prom_port = free_port(), free_port()
+    assert am_port != prom_port
+    am = tmp_path / "alertmanager"
+    am.mkdir(mode=0o700)
     for name in ("ca.pem", "client.pem", "client.key"):
-        shutil.copy2(root / name, config / name)
-    (config / "token").write_text("test-webhook-secret\n")
-    (config / "token").chmod(0o600)
-    (config / "alertmanager.yml").write_text(f"""
+        shutil.copy2(pki / name, am / name)
+    (am / "token").write_text("test-webhook-secret\n")
+    (am / "token").chmod(0o600)
+    (am / "alertmanager.yml").write_text(f"""
 route:
   receiver: sre-native
   group_by: [cluster, namespace, deployment]
   group_wait: 0s
-  group_interval: 1m
-  repeat_interval: 1m
+  group_interval: 5s
+  repeat_interval: 1h
 receivers:
   - name: sre-native
     webhook_configs:
-      - url: https://127.0.0.1:{port}/alerts
+      - url: https://127.0.0.1:{webhook_port}/alerts
         send_resolved: false
         http_config:
           follow_redirects: false
           authorization:
             type: Bearer
-            credentials_file: /etc/sre/token
+            credentials_file: {am / "token"}
           tls_config:
-            ca_file: /etc/sre/ca.pem
-            cert_file: /etc/sre/client.pem
-            key_file: /etc/sre/client.key
+            ca_file: {am / "ca.pem"}
+            cert_file: {am / "client.pem"}
+            key_file: {am / "client.key"}
 """)
-    # Only the issuer's public CA, the designated client identity and the
-    # lab token are mounted. The CA key and receiver private key stay out.
-    cmd = ["docker", "run", "--detach", "--network", "host",
-           "--user", f"{os.getuid()}:{os.getgid()}", "--tmpfs", "/alertmanager:rw,mode=1777",
-           "--mount", f"type=bind,source={config},target=/etc/sre,readonly",
-           ALERTMANAGER_IMAGE, "--config.file=/etc/sre/alertmanager.yml",
-           "--storage.path=/alertmanager", "--cluster.listen-address=",
-           "--web.listen-address=127.0.0.1:19093"]
-    container = subprocess.check_output(cmd, text=True, timeout=180).strip()
-    try:
-        for _ in range(60):
-            conn = http.client.HTTPConnection("127.0.0.1", 19093, timeout=2)
-            try:
-                conn.request("GET", "/-/ready")
-                response = conn.getresponse()
-                response.read()
-                if response.status == 200:
-                    break
-            except OSError:
-                pass
-            finally:
-                conn.close()
-            time.sleep(1)
-        else:
-            pytest.fail("disposable Alertmanager did not become ready")
-        now = datetime.now(timezone.utc)
-        payload = [{"labels": {"alertname": "CheckoutLatency", "cluster": "lab-a",
-                               "namespace": "golden-demo", "deployment": "checkout-api", "severity": "sev2"},
-                    "annotations": {"summary": "synthetic checkout alert through real Alertmanager"},
-                    "startsAt": now.isoformat(), "endsAt": (now + timedelta(minutes=5)).isoformat()}]
-        conn = http.client.HTTPConnection("127.0.0.1", 19093, timeout=5)
-        try:
-            conn.request("POST", "/api/v2/alerts", json.dumps(payload), {"Content-Type": "application/json"})
-            response = conn.getresponse()
-            response.read()
-            assert response.status == 200
-        finally:
-            conn.close()
-        for _ in range(60):
-            deliveries = list(spool.glob("delivery-*"))
-            if deliveries:
-                break
-            time.sleep(1)
-        else:
-            pytest.fail("no admitted real Alertmanager webhook")
-        (delivery,) = deliveries
+    prom = tmp_path / "prometheus"
+    prom.mkdir(mode=0o700)
+    (prom / "rules.yml").write_text("""
+groups:
+- name: checkout-fault
+  rules:
+  - alert: CheckoutScrapeFailed
+    expr: up{job="checkout-lab"} == 0
+    for: 2s
+    labels:
+      cluster: lab-a
+      namespace: golden-demo
+      deployment: checkout-api
+      severity: sev2
+    annotations:
+      summary: checkout lab metrics scrape failed
+""")
+    (prom / "prometheus.yml").write_text(f"""
+global:
+  scrape_interval: 1s
+  scrape_timeout: 1s
+  evaluation_interval: 1s
+rule_files:
+- {prom / "rules.yml"}
+alerting:
+  alertmanagers:
+  - static_configs:
+    - targets: ['127.0.0.1:{am_port}']
+scrape_configs:
+- job_name: checkout-lab
+  static_configs:
+  - targets: ['127.0.0.1:{target_port}']
+""")
+    query = 'max(up{job="checkout-lab"})'
+    query_path = "/api/v1/query?" + urlencode({"query": query})
+
+    def up_is(value):
+        def check(obj):
+            samples = obj["data"]["result"]
+            return (obj["status"] == "success" and obj["data"]["resultType"] == "vector"
+                    and len(samples) == 1 and samples[0]["value"][1] == str(value))
+        return check
+
+    def firing(obj):
+        return any(alert["labels"]["alertname"] == "CheckoutScrapeFailed" and alert["state"] == "firing"
+                   for alert in obj["data"]["alerts"])
+
+    def am_active(obj):
+        return any(alert["labels"]["alertname"] == "CheckoutScrapeFailed" and alert["status"]["state"] == "active"
+                   for alert in obj)
+
+    proof = {}
+    statuses = []
+    am_args = [f"--config.file={am / 'alertmanager.yml'}", f"--storage.path={am / 'data'}",
+               "--cluster.listen-address=", f"--web.listen-address=127.0.0.1:{am_port}",
+               f"--web.external-url=http://127.0.0.1:{am_port}"]
+    prom_args = [f"--config.file={prom / 'prometheus.yml'}", f"--storage.tsdb.path={prom / 'data'}",
+                 "--storage.tsdb.retention.time=1h", f"--web.listen-address=127.0.0.1:{prom_port}",
+                 f"--web.external-url=http://127.0.0.1:{prom_port}"]
+    with real_process(ALERTMANAGER, am_args, am / "process.log", am_port), real_process(PROMETHEUS, prom_args, prom / "process.log", prom_port):
+        statuses.append(http_get(target_port, "/metrics")[0])
+        proof["healthy-query.json"] = wait_json(prom_port, query_path, up_is(1))
+        proof["healthy-alerts.json"] = wait_json(prom_port, "/api/v1/alerts", lambda obj: not obj["data"]["alerts"])
+        assert not list(spool.iterdir())
+
+        failed.set()
+        statuses.append(http_get(target_port, "/metrics")[0])
+        proof["fault-query.json"] = wait_json(prom_port, query_path, up_is(0))
+        proof["firing-alerts.json"] = wait_json(prom_port, "/api/v1/alerts", firing)
+        proof["alertmanager-firing.json"] = wait_json(am_port, "/api/v2/alerts", am_active)
+        delivery = wait_for("real Alertmanager webhook", lambda: next(iter(spool.glob("delivery-*")), None))
+        assert len(list(spool.glob("delivery-*"))) == 1
         alert, plan = delivery / "alert.json", delivery / "plan.json"
         received = json.loads(alert.read_bytes())
         assert received["receiver"] == "sre-native" and received["status"] == "firing"
         assert received["version"] == "4" and received["truncatedAlerts"] == 0
-        assert received["alerts"][0]["labels"] == payload[0]["labels"]
+        assert received["commonLabels"]["alertname"] == "CheckoutScrapeFailed"
+        assert received["alerts"][0]["labels"]["job"] == "checkout-lab"
+        assert all(received["commonLabels"][key] == value for key, value in
+                   {"cluster": "lab-a", "namespace": "golden-demo", "deployment": "checkout-api"}.items())
         assert plan.read_bytes() == native("plan-alert", "--file", alert, *TARGET, "--out", "-")
-        assert json.loads(plan.read_bytes())["source_authenticated"] is False
-    finally:
-        # Capture producer logs on failure through pytest, then remove only this lab container.
-        try:
-            logs = subprocess.run(["docker", "logs", "--tail", "80", container], capture_output=True, text=True, timeout=15)
-            print(logs.stdout, logs.stderr)
-        finally:
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=30, check=True)
+
+        results = tmp_path / "results"
+        results.mkdir(mode=0o700)
+        args = [sys.executable, str(SCRIPT.with_name("alert_worker.py")), "--delivery", str(delivery),
+                "--results", str(results), "--native-cli", str(Path(NATIVE).resolve()),
+                "--rca-cli", str(Path(RCA_CLI).absolute()), *TARGET, "--kube-api", kube_url,
+                "--prometheus", f"http://127.0.0.1:{prom_port}", "--query", query]
+        receipt = json.loads(subprocess.run(args, check=True, capture_output=True, timeout=30).stdout)
+        assert receipt["status"] == "REVIEWED"
+        assert len(kube_reads) == 2
+        result = results / delivery.name
+        for name, digest in receipt["files"].items():
+            raw = (result / name).read_bytes()
+            assert hashlib.sha256(raw).hexdigest() == digest
+            proof[name] = raw
+        proof["worker-receipt.json"] = (result / "receipt.json").read_bytes()
+        bundle = json.loads(proof["evidence.json"])
+        metrics = [item for item in bundle["evidence"] if item["source"] == "prometheus"]
+        assert len(metrics) == 1
+        attrs = metrics[0]["attributes"]
+        assert attrs["promql"] == query
+        samples = json.loads(attrs["samples_json"])
+        assert len(samples) == 1 and float(samples[0]["value"]) == 0
+        assert all(receipt[key] is False for key in ("source_authenticated", "root_cause_verified", "recovery_verified", "execution_authorized"))
+        assert subprocess.run(args, capture_output=True, timeout=10).returncode == 3 and len(kube_reads) == 2
+
+        failed.clear()
+        statuses.append(http_get(target_port, "/metrics")[0])
+        proof["recovered-query.json"] = wait_json(prom_port, query_path, up_is(1))
+        proof["resolved-alerts.json"] = wait_json(prom_port, "/api/v1/alerts", lambda obj: not obj["data"]["alerts"])
+        proof["alertmanager-resolved.json"] = wait_json(am_port, "/api/v2/alerts", lambda obj: not am_active(obj))
+        assert statuses == [200, 503, 200]
+        assert len(list(spool.glob("delivery-*"))) == 1
+    out = Path(os.environ.get("SRE_ALERT_REAL_PROOF", str(tmp_path / "proof")))
+    write_producer_proof(out, proof, delivery_sha=receipt["delivery_sha256"], http_statuses=statuses)
+    expected = subprocess.check_output(["git", "-C", str(SCRIPT.parents[2]), "rev-parse", "HEAD"], text=True).strip()
+    verifier = [sys.executable, str(SCRIPT.with_name("verify_real_producer_proof.py")),
+                "--native-cli", str(Path(NATIVE).resolve()), "--expected-sha", expected]
+    good = subprocess.run([*verifier, "--proof", str(out)], check=True, capture_output=True, timeout=20)
+    check = json.loads(good.stdout)
+    assert check["status"] == "STRUCTURALLY_LINKED" and check["production_eligible"] is False
+    # Fresh independent verifier subprocess rejects both a byte mutation and
+    # a self-rehashed but contradictory recovery observation.
+    for mode in ("bytes", "repinned-recovery", "repinned-fingerprint"):
+        tampered = tmp_path / f"tampered-{mode}"
+        shutil.copytree(out, tampered)
+        name = "recovered-query.json" if mode != "repinned-fingerprint" else "alertmanager-firing.json"
+        target = tampered / name
+        obj = json.loads(target.read_bytes())
+        if mode == "repinned-fingerprint":
+            obj[0]["fingerprint"] = "0000000000000000"
+        else:
+            obj["data"]["result"][0]["value"][1] = "0"
+        target.write_text(json.dumps(obj))
+        if mode != "bytes":
+            marker = tampered / "manifest.json"
+            manifest = json.loads(marker.read_bytes())
+            manifest["files"][name] = file_hash(target)
+            marker.write_text(json.dumps(manifest))
+        rejected = subprocess.run([*verifier, "--proof", str(tampered)], capture_output=True, timeout=20)
+        assert rejected.returncode == 3 and not rejected.stdout
+    print("PASS offline producer evidence review and three negative cases")
