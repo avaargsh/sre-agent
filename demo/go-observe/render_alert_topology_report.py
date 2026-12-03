@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from alert_resolution import decode, require, sha
 from alert_webhook import MAX_ALERT, MAX_PLAN, read_private
 import verify_alert_rca as rca
+from alert_change_timeline import MAX_TIMELINE, verify_timeline
 
 FLAGS = ('source_authenticated', 'root_cause_verified', 'recovery_verified', 'execution_authorized')
 LIMITS = {'alert.json': MAX_ALERT, 'plan.json': MAX_PLAN, 'evidence.json': 16 << 20,
@@ -89,7 +90,7 @@ def render(args):
                      'replica_set_uid': chain['replica_set']['uid'], 'replica_set_name': chain['replica_set']['name'],
                      'slice_uid': link['slice_uid'], 'slice_name': link['slice_name'], 'endpoint_ready': link['ready']})
     require(type(topology['ready_endpoints']) is int and topology['ready_endpoints'] == sum(row['endpoint_ready'] for row in rows))
-    return {'schema_version': 'sre.alert-topology-report/v1', 'status': 'STRUCTURALLY_LINKED', 'incident_id': incident,
+    result = {'schema_version': 'sre.alert-topology-report/v1', 'status': 'STRUCTURALLY_LINKED', 'incident_id': incident,
             'delivery_sha256': delivery, 'parent_bundle_sha256': parent, 'candidate': report['hypotheses'][0],
             'deployment_uid': readiness['deployment_uid'], 'service': topology['target'],
             'ready_endpoints': topology['ready_endpoints'], 'pods': rows,
@@ -97,6 +98,17 @@ def render(args):
             'files': {name: sha(data) for name, data in files.items()},
             'unverified': ['readiness failure cause', 'alert dependency and actual traffic path', 'service recovery'],
             'independently_verified': False, **{flag: False for flag in FLAGS}}
+    options = (args.change_timeline, args.change_window_start, args.change_window_end)
+    if any(value is not None for value in options):
+        require(all(options))
+        change_raw = read_private(args.change_timeline, MAX_TIMELINE)
+        kube = next(item for item in bundle['evidence'] if item['source'] == 'kubernetes')
+        result['change_timeline'] = verify_timeline(decode(change_raw), kube['attributes'], ownership, topology,
+                                                    args.change_window_start, args.change_window_end)
+        result['files']['change-timeline.json'] = sha(change_raw)
+        result['schema_version'] = 'sre.alert-topology-report/v2'
+        result['unverified'].append('causality of retained rollout revisions')
+    return result
 
 
 def main():
@@ -106,6 +118,9 @@ def main():
     for name in ('cluster', 'namespace', 'deployment', 'expected-query', 'service', 'service-uid', 'expected-selector'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--expected-target-port', type=int, required=True)
+    parser.add_argument('--change-timeline', type=Path)
+    parser.add_argument('--change-window-start')
+    parser.add_argument('--change-window-end')
     try:
         print(json.dumps(render(parser.parse_args()), sort_keys=True))
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError, subprocess.TimeoutExpired):

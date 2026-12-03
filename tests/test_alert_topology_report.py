@@ -1,5 +1,6 @@
 """Supplemental RCA projection; native offline verifier is a test double."""
 import copy
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -24,7 +25,7 @@ def sha(data):
 
 @pytest.mark.parametrize('fault', [None, 'worker-digest', 'worker-authority', 'rca-promotion',
                                   'native-review', 'native-topology', 'ownership-digest',
-                                  'endpoint-uid', 'endpoint-ready', 'counter-type'])
+                                  'endpoint-uid', 'endpoint-ready', 'counter-type', 'timeline', 'timeline-bad', 'timeline-partial'])
 def test_report(tmp_path, fault):
     flags = dict(source_authenticated=False, root_cause_verified=False, recovery_verified=False,
                  execution_authorized=False)
@@ -63,6 +64,33 @@ def test_report(tmp_path, fault):
                      observed_at='2026-12-03T00:00:02Z', chains=[{'deployment': {'uid': 'dep-uid', 'name': 'checkout',
                      'resource_version': '10'}, 'replica_set': {'uid': 'rs-uid', 'name': 'checkout-rs'},
                      'pod': {'uid': 'pod-uid', 'name': 'pod-a', 'resource_version': '11'}}], **flags)
+    change_options = []
+    if fault in ('timeline', 'timeline-bad', 'timeline-partial'):
+        dep = {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'checkout', 'namespace': 'demo',
+               'uid': 'dep-uid', 'resourceVersion': '10', 'generation': 1}, 'status': {'observedGeneration': 1}}
+        rs = {'metadata': {'uid': 'rs-uid', 'name': 'checkout-rs', 'namespace': 'demo', 'resourceVersion': '9',
+              'creationTimestamp': '2026-12-03T00:00:00Z', 'annotations': {'deployment.kubernetes.io/revision': '1'},
+              'ownerReferences': [{'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'checkout', 'uid': 'dep-uid', 'controller': True}]},
+              'spec': {'replicas': 1}}
+        listing = {'kind': 'ReplicaSetList', 'apiVersion': 'apps/v1', 'metadata': {'resourceVersion': '13'}, 'items': [rs]}
+        def source(path, obj):
+            data = raw(obj)
+            return {'endpoint': '/apis/apps/v1/namespaces/demo/' + path, 'response_sha256': sha(data),
+                    'raw_response_base64': base64.b64encode(data).decode()}
+        ownership['chains'][0]['deployment']['sha256'] = sha(raw(dep))
+        ownership['chains'][0]['replica_set']['resource_version'] = '9'
+        start, end = '2026-12-03T00:00:00Z', '2026-12-03T00:00:03Z'
+        change = {'schema_version': 'sre.change-timeline/v1', 'status': 'OBSERVED', 'relationship': 'TIME_OVERLAP_ONLY',
+                  'explanation': 'ReplicaSet creation timestamps are observations, not evidence that this change caused or resolved an incident; RCA remains UNVERIFIED.',
+                  'namespace': 'demo', 'deployment': 'checkout', 'deployment_uid': 'dep-uid', 'generation': 1, 'resource_version': '10',
+                  'collected_at': '2026-12-03T00:00:04Z', 'window_start': start, 'window_end': end,
+                  'sources': [source('deployments/checkout', dep), source('replicasets', listing), source('deployments/checkout', dep)],
+                  'revisions': [{'uid': 'rs-uid', 'name': 'checkout-rs', 'revision': '1', 'created_at': start, 'resource_version': '9', 'replicas': 1}]}
+        if fault == 'timeline-bad': change['relationship'] = 'NO_REVISION_CREATED_IN_WINDOW'
+        change_file = tmp_path / 'change.json'
+        change_file.write_bytes(raw(change))
+        change_options = ['--change-timeline', str(change_file)]
+        if fault != 'timeline-partial': change_options += ['--change-window-start', start, '--change-window-end', end]
     op = tmp_path / 'ownership.json'
     op.write_bytes(raw(ownership))
     topology = dict(schema_version='sre.alert-service-topology/v1', status='LINKED', incident_id='alert-test',
@@ -99,9 +127,9 @@ else: sys.exit(2)
                           '--ownership', str(op), '--service-topology', str(tp), '--native-cli', str(native),
                           '--cluster', 'lab', '--namespace', 'demo', '--deployment', 'checkout',
                           '--expected-query', 'up', '--service', 'svc', '--service-uid', 'svc-uid',
-                          '--expected-target-port', '8080', '--expected-selector', 'app=checkout'], capture_output=True, timeout=10)
+                          '--expected-target-port', '8080', '--expected-selector', 'app=checkout', *change_options], capture_output=True, timeout=10)
     assert {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()} == before
-    if fault is None:
+    if fault in (None, 'timeline'):
         assert run.returncode == 0, run.stderr
         result = json.loads(run.stdout)
         assert result['status'] == 'STRUCTURALLY_LINKED' and result['delivery_sha256'] == delivery
@@ -110,5 +138,12 @@ else: sys.exit(2)
         assert result['pods'][0]['replica_set_uid'] == 'rs-uid'
         assert all(result[k] is False for k in flags)
         assert result['files']['ownership.json'] == sha(op.read_bytes())
+        if fault == 'timeline':
+            assert result['schema_version'] == 'sre.alert-topology-report/v2'
+            assert result['files']['change-timeline.json'] == sha(change_file.read_bytes())
+            assert result['change_timeline']['relationship'] == 'TIME_OVERLAP_ONLY'
+            assert result['change_timeline']['root_cause_verified'] is False
+        else:
+            assert result['schema_version'] == 'sre.alert-topology-report/v1' and 'change_timeline' not in result
     else:
         assert run.returncode == 3 and not run.stdout, (run.stdout, run.stderr)

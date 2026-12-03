@@ -271,3 +271,42 @@ the report is not signed provenance. The readiness producer test now
 requires the supplement and optionally exports it outside the immutable
 worker and lab manifest inventories. Local tests substitute the native
 verifier; the native producer gate remains required.
+
+## Optional fifth-round rollout timeline supplement (v2)
+
+Reuse the existing native collect-changes command after the Service
+topology observation. A separate, operator-approved change-reader role
+allows namespaced ReplicaSet LIST; it is not part of the default reader.
+Supply a UTC RFC3339 start/end window (maximum 24h) that includes the
+first-round observation and ends no later than the change collection.
+See [go-change-timeline.md](go-change-timeline.md) for collection and RBAC.
+Append all three options to the existing topology report invocation:
+
+```bash
+--change-timeline /secure/change-timeline.json \
+--change-window-start "$START" --change-window-end "$END"
+```
+
+The v2 report first performs the existing native parent replays, then
+decodes and hashes all three captured raw responses, verifies the two
+Deployment reads are byte-identical to the pinned ownership source, and
+checks the complete ReplicaSet list and all current ownership chain
+ReplicaSet identities/versions. The timeline must have been collected
+after the Service topology observation and inside the original two-minute
+evidence window. Recompute retained revision order and overlap using
+nanosecond UTC timestamps and explicit operator window pins; refuse drift,
+pagination, changed owner references, invalid types or conflicting
+projection. The supplement retains the timeline digest and compact
+revision facts without copying raw source responses. Without these
+options the v1 report is unchanged.
+
+TIME_OVERLAP_ONLY is correlation, not a cause. NO_REVISION_CREATED_IN_WINDOW
+does not rule out deleted revisions or other changes. The caller's time
+window is not independently authenticated. The collector includes raw
+Kubernetes responses which may contain sensitive configuration; protect
+the original private files and do not publish them indiscriminately.
+This offline join is stricter than general collect-changes; if source
+bytes, resource versions or window change, return UNKNOWN. No added
+collector permissions, source attestation or automatic action. Local
+regressions use synthetic timeline responses and native parent verifier
+doubles; actual fifth-round collector/Kind acceptance is not established.
