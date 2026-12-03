@@ -125,3 +125,50 @@ measurements. The existing exact root-cause-ID scoring contract is
 unchanged; free-form semantic equivalence is not measured. Later Base,
 SFT and GRPO comparisons must collect real predictions on separately
 pinned, leakage-reviewed holdouts with the same label contract.
+
+## Cross-file train/holdout separation gate
+
+Before a Base/SFT/GRPO comparison, use
+`scripts/audit_sre_grpo_dataset_separation.py` with two separately pinned
+files. The training file must contain only `train` Episodes; the holdout
+file must contain only the selected `validation` or `test` split. The gate
+rejects cross-file Episode ID collisions, fault-family overlap, and identical
+complete observation sets after case-folding and whitespace normalization.
+It opens regular files without following symlinks and verifies each exact
+byte stream against its externally supplied SHA-256.
+
+Example: extract a train-only file from the existing mixed synthetic fixture,
+then audit it against the paired synthetic diagnostic holdout:
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+source = Path("benchmarks/grpo/synthetic-episodes.jsonl")
+rows = [
+    row for line in source.read_text(encoding="utf-8").splitlines() if line
+    for row in [json.loads(line)] if row["split"] == "train"
+]
+Path("/tmp/sre-train-only.jsonl").write_text(
+    "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+    encoding="utf-8",
+)
+PY
+TRAIN_SHA256="$(sha256sum /tmp/sre-train-only.jsonl | cut -d' ' -f1)"
+python scripts/audit_sre_grpo_dataset_separation.py --training-dataset /tmp/sre-train-only.jsonl --expected-training-sha256 "$TRAIN_SHA256" --holdout-dataset benchmarks/grpo/diagnostic-pairs-holdout.jsonl --expected-holdout-sha256 62e9986378bbb3b495b042e9fd092c5df149a942c8eefb9bfdcf06f73a8d794c --holdout-split test
+```
+
+The current fixture audit is expected to report 1 training Episode and 12
+holdout Episodes across 1 and 6 disjoint fault families. One synthetic
+training Episode is only a contract fixture, not a sufficient training
+corpus. The paired holdout is public and synthetic, not blinded and not
+evidence of real Kubernetes faults. The audit detects exact normalized
+evidence-set reuse only; it does not detect semantic paraphrases or prove
+source provenance. All authority and production flags remain false.
+
+Run the focused tests with:
+
+```bash
+PYTHONPATH=src python -m pytest -q tests/test_grpo_dataset_audit.py tests/test_grpo_diagnostic_pairs.py
+```
