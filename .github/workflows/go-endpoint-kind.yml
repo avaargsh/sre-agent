@@ -18,6 +18,8 @@ on:
       - "src/agentic_aiops/**"
       - "pyproject.toml"
       - "demo/go-endpoint/**"
+      - "demo/go-observe/sre-agent-event-rbac.yaml"
+      - "demo/k8s/**"
       - ".github/workflows/go-endpoint-kind.yml"
 
 permissions:
@@ -91,6 +93,15 @@ jobs:
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/endpoint-wheel" .
           python -m venv "$RUNNER_TEMP/endpoint-venv"
           "$RUNNER_TEMP/endpoint-venv/bin/python" -m pip install --no-deps --no-index "$RUNNER_TEMP"/endpoint-wheel/*.whl
+      - name: Recheck independently captured kubelet readiness Event witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python demo/go-endpoint/event_witness.py review \
+            --parent "$RUNNER_TEMP/endpoint-proof/readiness" \
+            --event-proof "$RUNNER_TEMP/endpoint-proof/readiness-events" \
+            --native-cli "$RUNNER_TEMP/sre-endpoint-replay" > "$RUNNER_TEMP/endpoint-event-review.json"
+          cmp "$RUNNER_TEMP/endpoint-event-review.json" "$RUNNER_TEMP/endpoint-proof/readiness-events/receipt.json"
       - name: Recheck independent Oracle and render pinned JSON and printable RCA
         run: |
           python demo/go-endpoint/render_lab_rca.py \
@@ -105,4 +116,10 @@ jobs:
         with:
           name: go-endpoint-rca-${{ github.sha }}
           path: ${{ runner.temp }}/endpoint-rca/
+          if-no-files-found: error
+      - name: Upload independently replayed Event witness receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-endpoint-event-review-${{ github.sha }}
+          path: ${{ runner.temp }}/endpoint-event-review.json
           if-no-files-found: error

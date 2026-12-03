@@ -401,3 +401,53 @@ The reports remain **UNKNOWN root cause**, with execution, recovery and
 production eligibility unverified. Replaying administratively supplied probes
 does not independently authenticate how the files were collected. This integration step does not replace the
 independent lab Oracle or prove that a live Kind run has taken place.
+
+### Readiness Event witness (separate supplemental gate)
+
+The live harness also creates a dedicated, namespace-scoped core/v1
+Event LIST-only ServiceAccount. The Endpoint observer retains its existing
+Service/EndpointSlice permissions and cannot list Events. Before injection,
+and after the stable running Pods are observed NotReady but before clearing
+the sentinel, the native CLI collects EventLists over HTTPS with the private
+Event token. The test admin independently requests the exact list
+resourceVersion with the same UID selector and limit. Both raw sources and
+the native redacted report are retained; JSON equality permits only
+serialization formatting differences. No credentials are archived.
+
+For both of the same checkout Pod UIDs, the during sample must contain a new
+retained kubelet-reported Warning/Unhealthy readiness-probe Event for the
+checkout container, or an increased occurrence counter for its existing Event
+UID. An unchanged, decreased, unrelated, liveness or wrong-container Event
+is not sufficient. Bounded polling allows delivery/aggregation lag; the
+first matching complete phase is retained, not the intermediate polls.
+The parent readiness witness still checks stable Deployment, Pod and
+container identities and direct health before/during/after. The independent
+Endpoint Oracle separately evaluates fault and recovery probes.
+
+The proof lives under `readiness-events/` alongside (not inside) the three
+v2 scenario inventories, with a receipt binding all nine readiness snapshot
+files and both phases of original EventLists, independent admin lists and
+native reports. Historical v2 manifest and RCA artifact layouts are
+unchanged; the new workflow requires the supplement before publishing the
+RCA and uploads its review receipt separately.
+
+After verifying the downloaded v2 manifest, use the exact producing native
+CLI to reproduce the receipt:
+
+```bash
+python3 demo/go-endpoint/event_witness.py review \
+  --parent /path/to/go-endpoint-proof/readiness \
+  --event-proof /path/to/go-endpoint-proof/readiness-events \
+  --native-cli /path/to/sre-agent > /tmp/event-review.json
+cmp /tmp/event-review.json /path/to/go-endpoint-proof/readiness-events/receipt.json
+```
+
+The receipt is a structural, lab-specific corroboration. Event retention,
+aggregation, timestamps, reporting labels and offline files do not establish
+authenticated source, precise event freshness, causality, recovery or
+production authority. Raw messages may contain sensitive data; the receipt
+has counts and identities only. The native control-plane unit integration
+uses operator-authored Event fixtures, not genuine kubelet events. Only a
+successful execution of the disposable Kind workload workflow can exercise
+the actual kubelet-generated path. Do not equate the control-plane test or
+downloaded replay with that live acceptance.

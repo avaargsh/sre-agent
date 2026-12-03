@@ -23,6 +23,7 @@ kind get kubeconfig --name golden-endpoint > "$ADMIN"
 export KUBECONFIG="$ADMIN"
 kubectl apply -f demo/k8s/golden-stack.yaml
 kubectl apply -f demo/go-endpoint/reader-role.yaml
+kubectl apply -f demo/go-observe/sre-agent-event-rbac.yaml
 # Lab-only probe checks the existing health endpoint plus a test-admin sentinel.
 # The shared golden workload and health endpoint remain unchanged.
 kubectl -n golden-demo patch deploy/checkout-api --type=json \
@@ -52,9 +53,11 @@ kubectl config --kubeconfig="$OBS" set-context observer --cluster=endpoint-kind 
 kubectl config --kubeconfig="$OBS" use-context observer >/dev/null
 chmod 0600 "$OBS"
 
-# The CLI deliberately accepts no Kubernetes token. kubectl proxy authenticates
+# The Endpoint CLI accepts no Kubernetes token. The separate native Event
+# collector uses direct HTTPS and a dedicated list-only account. kubectl proxy authenticates
 # with the disposable read-only kubeconfig and exposes only a loopback endpoint.
 PROXY_PID=""
+EVENT_SECRET_DIR=""
 READINESS_PODS=()
 restore() {
   # If a fault was interrupted, clear the saved Pods before scaling back up.
@@ -67,6 +70,7 @@ restore() {
   fi
   kubectl -n golden-demo scale deploy/checkout-api --replicas=2 >/dev/null 2>&1 || true
   rm -f "$OBS" /tmp/go-endpoint-ca.crt "$ADMIN"
+  if [[ -n "$EVENT_SECRET_DIR" ]]; then rm -f "$EVENT_SECRET_DIR/token"; rmdir "$EVENT_SECRET_DIR"; fi
 }
 trap restore EXIT
 
@@ -358,8 +362,29 @@ readiness_snapshot() {
   return 1
 }
 READINESS="$ROOT/readiness"
+EVENT_ROOT="$ROOT/readiness-events"
+(umask 077; mkdir -m 0700 "$EVENT_ROOT")
+# Independent Event account, no enlargement of Endpoint reader privileges.
+EVENT_SA=system:serviceaccount:golden-demo:sre-agent-event-reader
+test "$(kubectl auth can-i list events --as="$EVENT_SA" -n golden-demo)" = yes
+for verb in get create patch delete; do
+  test "$(kubectl auth can-i "$verb" events --as="$EVENT_SA" -n golden-demo)" = no
+done
+test "$(kubectl auth can-i list pods --as="$EVENT_SA" -n golden-demo)" = no
+test "$(kubectl auth can-i get deployments --as="$EVENT_SA" -n golden-demo)" = no
+test "$(kubectl auth can-i list secrets --as="$EVENT_SA" -n golden-demo)" = no
+test "$(kubectl auth can-i list events --as="$EVENT_SA" -n default)" = no
+test "$(kubectl auth can-i list events --as="$SA" -n golden-demo)" = no
+EVENT_SECRET_DIR="$(mktemp -d /tmp/go-endpoint-event-reader.XXXXXX)"
+(umask 077; kubectl -n golden-demo create token sre-agent-event-reader --duration=10m > "$EVENT_SECRET_DIR/token")
+capture_readiness_events() {
+  python3 demo/go-endpoint/event_witness.py capture --parent "$READINESS" \
+    --event-proof "$EVENT_ROOT" --native-cli "$SRE_AGENT_BIN" --phase "$1" \
+    --kube-api "$SERVER" --ca-file /tmp/go-endpoint-ca.crt --kube-token-file "$EVENT_SECRET_DIR/token"
+}
 wait_ready positive "$READINESS/preflight.json"
 readiness_snapshot "$READINESS" before
+capture_readiness_events before
 snapshot "$READINESS" before
 probe "$READINESS" before
 names="$(python3 demo/go-endpoint/readiness_witness.py names "$READINESS" before)"
@@ -372,6 +397,7 @@ wait_http_failure "$READINESS/convergence-probes.txt"
 snapshot_during "$READINESS"
 probe "$READINESS" during
 readiness_snapshot "$READINESS" during
+capture_readiness_events during
 for pod in "${READINESS_PODS[@]}"; do
   kubectl -n golden-demo exec "$pod" -c checkout -- rm -f /tmp/sre-endpoint-readiness-block
 done
@@ -381,6 +407,8 @@ snapshot "$READINESS" after
 probe "$READINESS" after
 readiness_snapshot "$READINESS" after
 python3 demo/go-endpoint/readiness_witness.py verify "$READINESS"
+(umask 077; set -o noclobber; python3 demo/go-endpoint/event_witness.py review \
+  --parent "$READINESS" --event-proof "$EVENT_ROOT" --native-cli "$SRE_AGENT_BIN" > "$EVENT_ROOT/receipt.json")
 judge "$READINESS" endpoint-readiness-001 NO_READY_ENDPOINTS NO_READY_ENDPOINTS_OBSERVED MATCHED_INJECTED_OUTAGE
 READINESS_PODS=()
 
