@@ -31,12 +31,12 @@ fault injection, model inference, training or write authority.
 
 | Source coverage | Cases | What exists |
 | --- | ---: | --- |
-| `oracle_lab` | 7 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery |
+| `oracle_lab` | 8 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding |
 | `signal_lab` | 0 | No current signal-only case; the CrashLoop case now has an independent Oracle harness |
-| `synthetic` | 7 | Six paired test-only families and one synthetic OOM training family |
+| `synthetic` | 6 | Five paired test-only families and one synthetic OOM training family |
 | `planned` | 3 | Container creation error, node disk pressure and liveness restart storm |
 
-Six Oracle lab cases have before/during/after harnesses; the client-DNS
+Seven Oracle lab cases have before/during/after harnesses (one scheduler-binding-only); the client-DNS
 case has paired healthy and faulty clients rather than same-client recovery.
 An executable script may still fail in a real cluster. The audit deliberately
 reports `live_acceptance: NOT_ASSESSED` and `live_verified_case_count: null`,
@@ -45,7 +45,8 @@ carry a precise next independent acceptance gate. Synthetic and planned cases
 do not have a live harness reference until an actual one is implemented.
 
 The existing paired holdout JSONL provides twelve test-only Episodes with
-one answerable and one unanswerable example per family. The existing
+one answerable and one unanswerable example per family. Scheduling retains its
+paired synthetic holdout alongside its lab inventory; the two are different evidence classes. The existing
 synthetic training fixture provides one answerable OOM Episode and a separate
 test-only unresolved-upstream abstention control; the latter is not counted
 as an additional fault case. The audit reuses the Episode loader across
@@ -99,6 +100,50 @@ not authentication of the run, freshness, a production RCA, permission to
 execute, or proof of general diagnostic capability. The source inventory
 hashes the fixture and independent evaluator; hosted Kind execution and
 independent artifact review are still required for live acceptance.
+
+## Controlled CPU scheduling (scheduler binding only)
+
+The native Pod reader now admits an explicitly Pending pre-container Pod
+with the unique condition `PodScheduled=False, Unschedulable`, emitting
+a Pod-scoped `PodUnschedulable` finding (empty container name). Neither
+the signal nor a scheduler message alone proves CPU causality. A bound
+Pending Pod with explicit `PodScheduled=True` remains UNKNOWN for workload health.
+
+The disposable one-node Kind harness creates three distinct Pod UIDs from the
+same workload spec: 10m CPU (before), an impossible 100001 CPU request (during),
+and 10m CPU (after). The independent reviewer checks unchanged node identity
+and allocatable CPU, unchanged normalized spec, scheduler-generated
+`FailedScheduling` / `Scheduled` Events, and the original restricted
+observer Pod report. It proves corrected scheduling of a replacement Pod,
+not same-Pod recovery, application readiness, or source authentication.
+
+```bash
+EXPECTED_SHA="$(git rev-parse HEAD)" PROOF_DIR=/tmp/sre-scheduling-proof \
+  bash demo/go-observe/pod-scheduling-kind.sh
+```
+
+For a CPU-only **control-plane component** experiment without Docker,
+provide separately verified Kubernetes API server, scheduler, kubectl and
+etcd executables, and run:
+
+```bash
+EXPECTED_SHA="$(git rev-parse HEAD)" PROOF_DIR=/tmp/sre-scheduling-controlplane-proof \
+  SCHEDULING_KUBE_BIN_DIR=/path/to/kubernetes-binaries SCHEDULING_ETCD_BIN=/path/to/etcd \
+  bash demo/go-observe/pod-scheduling-controlplane.sh
+```
+
+This starts loopback-only processes with temporary TLS credentials and an
+operator-authored Node capacity fixture. It never authors Pod scheduling
+conditions or Events. It deliberately has no kubelet or actual worker; the
+`control-plane-fixture` receipt scope must not be promoted to real Kind
+data-plane acceptance. Independently replay the retained evidence with the
+exact-revision native binary:
+
+```bash
+python3 demo/go-observe/pod-scheduling-oracle.py verify \
+  --directory /tmp/sre-scheduling-controlplane-proof --expected-sha "$RUN_SHA" \
+  --mode control-plane-fixture --native "$NATIVE_BINARY"
+```
 
 ## Promotion rules
 

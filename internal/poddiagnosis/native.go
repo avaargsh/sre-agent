@@ -67,20 +67,32 @@ func AssessNative(expected Target,raw []byte) (NativeReport,error) {
  version,e1:=field[string](root,"apiVersion");kind,e2:=field[string](root,"kind")
  if e1!=nil || e2!=nil || version!="v1" || kind!="Pod" {return NativeReport{},errInvalidPod}
  meta,e1:=object(root["metadata"],"namespace","name","uid","resourceVersion")
- spec,e2:=object(root["spec"],"containers")
- status,e3:=object(root["status"],"phase","containerStatuses")
+ spec,e2:=object(root["spec"],"containers","nodeName")
+ status,e3:=object(root["status"],"phase","containerStatuses","conditions","initContainerStatuses","ephemeralContainerStatuses")
  if e1!=nil || e2!=nil || e3!=nil {return NativeReport{},errInvalidPod}
  ns,e1:=field[string](meta,"namespace");name,e2:=field[string](meta,"name");uid,e3:=field[string](meta,"uid");rv,e4:=field[string](meta,"resourceVersion")
  phase,e5:=field[string](status,"phase")
  if e1!=nil || e2!=nil || e3!=nil || e4!=nil || e5!=nil {return NativeReport{},errInvalidPod}
  snapshot:=Snapshot{Target:Target{Namespace:ns,Name:name,UID:uid},ResourceVersion:rv,Phase:phase}
  if snapshot.Target!=expected || strings.TrimSpace(phase)=="" {return NativeReport{},errInvalidPod}
- containers,e1:=field[[]json.RawMessage](spec,"containers");statuses,e2:=field[[]json.RawMessage](status,"containerStatuses")
- if e1!=nil || e2!=nil || len(containers)==0 || len(containers)>128 || len(containers)!=len(statuses) {return NativeReport{},errInvalidPod}
+ containers,e1:=field[[]json.RawMessage](spec,"containers")
+ if e1!=nil || len(containers)==0 || len(containers)>128 {return NativeReport{},errInvalidPod}
+ var statuses []json.RawMessage
+ if _,ok:=status["containerStatuses"];ok {
+  statuses,e2=field[[]json.RawMessage](status,"containerStatuses")
+  if e2!=nil {return NativeReport{},errInvalidPod}
+ }
+ if len(statuses)!=0 && len(containers)!=len(statuses) {return NativeReport{},errInvalidPod}
  for _,entry:=range containers {
   m,err:=object(entry,"name");if err!=nil {return NativeReport{},err}
   name,err:=field[string](m,"name");if err!=nil {return NativeReport{},err}
   snapshot.Containers=append(snapshot.Containers,name)
+ }
+ if len(statuses)==0 {
+  assessment,err:=preContainerAssessment(expected,snapshot,spec,status)
+  if err!=nil {return NativeReport{},err}
+  digest:=sha256.Sum256(raw)
+  return NativeReport{SchemaVersion:"sre.pod-diagnosis/v1",Target:expected,ResourceVersion:rv,RawSHA256:hex.EncodeToString(digest[:]),Assessment:assessment},nil
  }
  for _,entry:=range statuses {
   m,err:=object(entry,"name","ready","restartCount","state","lastState");if err!=nil {return NativeReport{},err}

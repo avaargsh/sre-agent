@@ -48,7 +48,7 @@ def rewrite(root, data):
 def test_inventory_reports_separate_maturity_levels(module):
     report = module.audit(REPO)
     assert report["target_count"] == 17
-    assert report["coverage_counts"] == {"oracle_lab": 7, "signal_lab": 0, "synthetic": 7, "planned": 3}
+    assert report["coverage_counts"] == {"oracle_lab": 8, "signal_lab": 0, "synthetic": 6, "planned": 3}
     assert report["synthetic_holdout_episodes"] == 12
     assert report["synthetic_training_episodes"] == 1
     assert report["unassigned_control_episodes"] == ["synthetic-unresolved-001"]
@@ -147,3 +147,12 @@ def test_missing_crashloop_support_rejected(module, staged, field):
     (root / case["lab"][field]).unlink()
     with pytest.raises((ValueError, OSError)):
         module.audit(root)
+
+
+def test_scheduler_lab_retains_synthetic_holdout_identity(module):
+    report = module.audit(REPO)
+    row = next(r for r in report["cases"] if r["id"] == "scheduling-cpu")
+    assert row["coverage"] == "oracle_lab"
+    assert row["dataset"] == {"kind": "paired_holdout", "family": "holdout-scheduling-cpu"}
+    assert len(row["episode_ids"]) == 2
+    assert row["live_acceptance"] == "NOT_ASSESSED"

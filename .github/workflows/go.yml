@@ -73,6 +73,17 @@ jobs:
           grep -F 'test_native_verification_and_receipt PASSED' "$log"
           grep -F 'test_native_replay_binds_captured_report_bytes[True] PASSED' "$log"
           grep -F 'test_native_replay_binds_captured_report_bytes[False] PASSED' "$log"
+      - name: Verify scoped scheduler report and captured receipt bytes (synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SRE_SCHEDULING_TEST_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent"
+          test -x "$SRE_SCHEDULING_TEST_NATIVE"
+          log="$RUNNER_TEMP/sre-exact-go/scheduling-replay.log"
+          python -m pytest -v tests/test_pod_scheduling_oracle.py | tee "$log"
+          grep -F 'test_native_replay_and_receipt PASSED' "$log"
+          grep -F 'test_replay_uses_captured_report_bytes[False] PASSED' "$log"
+          grep -F 'test_replay_uses_captured_report_bytes[True] PASSED' "$log"
       - name: Fetch checksum-pinned real Prometheus and Alertmanager release binaries
         shell: bash
         run: |

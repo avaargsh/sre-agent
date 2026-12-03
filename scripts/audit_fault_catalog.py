@@ -125,7 +125,9 @@ def audit(repo):
         counts[level] += 1
         episodes = []
         if level in ("oracle_lab", "signal_lab"):
-            require(row["dataset"] is None, "lab and synthetic labels must not be conflated")
+            # A lab case can retain its separately labelled paired synthetic holdout.
+            require(row["dataset"] is None or (type(row["dataset"]) is dict and
+                    row["dataset"].get("kind") == "paired_holdout"), "lab dataset must remain paired holdout")
             lab = row["lab"]
             base_keys = {"workflow", "scripts", "markers", "native_commands", "recovery_scope"}
             require(type(lab) is dict and set(lab) in (base_keys, base_keys | {"independent_evaluator", "fixture"}),
@@ -170,7 +172,10 @@ def audit(repo):
                 require(not external_evaluator and not any(cmd.startswith("evaluate-") for cmd in commands)
                         and lab["recovery_scope"] == "none", "signal-only lab cannot claim recovery")
         elif level == "synthetic":
-            require(row["lab"] is None, "synthetic case cannot claim lab")
+            require(row["lab"] is None and row["dataset"] is not None, "synthetic case needs only a dataset")
+        else:
+            require(row["lab"] is None and row["dataset"] is None, "planned case cannot claim implementation")
+        if row["dataset"] is not None:
             ref = fields(row["dataset"], ("kind", "family"))
             kind, family = ref["kind"], identifier(ref["family"])
             require(kind in datasets and (kind, family) not in assigned, "invalid or duplicate dataset family")
@@ -185,8 +190,6 @@ def audit(repo):
                         "invalid synthetic training family")
             episodes = sorted(ep.episode_id for ep in group)
             covered_episodes.update(episodes)
-        else:
-            require(row["lab"] is None and row["dataset"] is None, "planned case cannot claim implementation")
         rows.append({**row, "episode_ids": episodes, "live_acceptance": "NOT_ASSESSED"})
     require(all(ep.episode_id in covered_episodes for ep in holdout), "uncatalogued paired holdout")
     require(all(ep.episode_id in covered_episodes for ep in training if ep.split == "train"),

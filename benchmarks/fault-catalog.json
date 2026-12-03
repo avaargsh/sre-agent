@@ -203,13 +203,32 @@
       "id": "scheduling-cpu",
       "title": "Unschedulable CPU request",
       "mechanism": "CPU request exceeds eligible node resources.",
-      "coverage": "synthetic",
-      "lab": null,
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-scheduling-kind.sh"
+        ],
+        "markers": [
+          "capture_phase before",
+          "capture_phase during",
+          "capture_phase after",
+          "MATCHED_CONTROLLED_CPU_SCHEDULING_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-scheduling-oracle.py",
+        "fixture": "demo/go-observe/pod-scheduling-fixtures.yaml"
+      },
       "dataset": {
         "kind": "paired_holdout",
         "family": "holdout-scheduling-cpu"
       },
-      "next_gate": "Inject a bounded impossible scheduling request; independently verify scheduler reason and corrected scheduling."
+      "next_gate": "Verify scheduler binding only: real one-node Kind CPU-filter failure and corrected replacement binding; separately verify kubelet/app health. The isolated scheduler fixture is not a real worker."
     },
     {
       "id": "missing-pvc",
