@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from alert_webhook import read_private, private_dir
-from verify_alert_rca import require, reject_constant, unique, verify, WORKER_SCHEMAS
+from verify_alert_rca import require, reject_constant, unique, verify, WORKER_SCHEMAS, FOLLOWUP_WORKER, FOLLOWUP_FILE, check_followup, utc_nanoseconds
 
 MAX_BYTES = 16 << 20
 QUERY = 'max(up{job="checkout-lab"})'
@@ -97,9 +97,14 @@ def utc_stamp(value):
 def verify_proof(proof, native, expected_sha):
     require(private_dir(proof))
     manifest = parse(read_private(proof / "manifest.json", MAX_BYTES))
-    require(manifest["schema_version"] in ("sre.real-producer-lab/v1", "sre.real-producer-lab/v2"))
-    kube = manifest["schema_version"] == "sre.real-producer-lab/v2"
+    require(manifest["schema_version"] in ("sre.real-producer-lab/v1", "sre.real-producer-lab/v2", "sre.real-producer-lab/v3"))
+    followup = manifest["schema_version"] == "sre.real-producer-lab/v3"
+    kube = manifest["schema_version"] != "sre.real-producer-lab/v1"
+    worker_files = WORKER | {FOLLOWUP_FILE} if followup else WORKER
     files = FILES | KUBE_FILES if kube else FILES
+    if followup:
+        require(manifest["scenario"] == "readiness")
+        files = files | {FOLLOWUP_FILE}
     require(set(p.name for p in proof.iterdir()) == files | {"manifest.json"})
     if kube:
         require(manifest["synthetic_kubernetes"] is False and manifest["synthetic_workload_fixture"] is True
@@ -157,9 +162,9 @@ def verify_proof(proof, native, expected_sha):
             and alert["alerts"][0]["annotations"] == am[0]["annotations"] == firing[0]["annotations"])
     key = sha((sha(raw["alert.json"]) + ":" + sha(raw["plan.json"])).encode("ascii"))
     worker = data["worker-receipt.json"]
-    require(worker["schema_version"] in WORKER_SCHEMAS and worker["status"] == "REVIEWED"
+    require(worker["schema_version"] in WORKER_SCHEMAS and (worker["schema_version"] == FOLLOWUP_WORKER) == followup and worker["status"] == "REVIEWED"
             and worker["delivery_sha256"] == manifest["delivery_sha256"] == key
-            and worker["files"] == {name: sha(raw[name]) for name in WORKER}
+            and worker["files"] == {name: sha(raw[name]) for name in worker_files}
             and all(worker[name] is False for name in ("source_authenticated", "root_cause_verified", "recovery_verified", "execution_authorized")))
     bundle, review, report = (data[name] for name in ("evidence.json", "review.json", "rca.json"))
     metrics = [item["attributes"] for item in bundle["evidence"] if item["source"] == "prometheus"]
@@ -181,6 +186,21 @@ def verify_proof(proof, native, expected_sha):
         args.extend(["--" + name, value])
     result = subprocess.run(args, check=True, capture_output=True, timeout=15)
     require(parse(result.stdout) == review)
+    if followup:
+        observed = data[FOLLOWUP_FILE]
+        check_followup(bundle, observed)
+        require(utc_nanoseconds(observed["observed_at"]) <= int(times[2] * 1_000_000_000))
+        # Independent admin fixture snapshot binds actual Ready conditions and
+        # resource versions, not just the first-round projected Pod phase.
+        fault_pods = {p["metadata"]["uid"]: p for p in data["fault-pods.json"]["items"]}
+        for item in observed["pods"]:
+            source = fault_pods[item["uid"]]
+            require(item["name"] == source["metadata"]["name"]
+                    and item["resource_version"] == source["metadata"]["resourceVersion"]
+                    and item["phase"] == source["status"]["phase"]
+                    and [c["status"] for c in source["status"]["conditions"] if c["type"] == "Ready"] == [item["ready_condition"]])
+        followup_args = [args[0], "verify-alert-readiness-followup", *args[2:], "--followup", str(proof / FOLLOWUP_FILE)]
+        require(subprocess.run(followup_args, check=True, capture_output=True, timeout=15).stdout == raw[FOLLOWUP_FILE])
     return {"schema_version": "sre.real-producer-review/v1", "status": "STRUCTURALLY_LINKED",
             "git_sha": expected_sha, "delivery_sha256": key, "production_eligible": False}
 

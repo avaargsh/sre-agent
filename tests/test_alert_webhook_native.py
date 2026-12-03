@@ -433,7 +433,8 @@ def write_producer_proof(path, files, *, delivery_sha, http_statuses, api_mode):
         "files": hashes,
     }
     if api_mode != "fixture":
-        receipt.update(schema_version="sre.real-producer-lab/v2", synthetic_kubernetes=False,
+        version = "sre.real-producer-lab/v3" if "readiness-followup.json" in files else "sre.real-producer-lab/v2"
+        receipt.update(schema_version=version, synthetic_kubernetes=False,
                        synthetic_workload_fixture=True, kubernetes_control_plane=True,
                        kubelet=False, controller_manager=False, scenario=api_mode)
         receipt["binaries"].update({name: {"sha256": file_hash(binary)}
@@ -586,13 +587,14 @@ scrape_configs:
         args = [sys.executable, str(SCRIPT.with_name("alert_worker.py")), "--delivery", str(delivery),
                 "--results", str(results), "--native-cli", str(Path(NATIVE).resolve()),
                 "--rca-cli", str(Path(RCA_CLI).absolute()), *TARGET, "--kube-api", kube_url,
-                "--prometheus", f"http://127.0.0.1:{prom_port}", "--query", query]
+                "--prometheus", f"http://127.0.0.1:{prom_port}", "--query", query, "--readiness-followup"]
         if kube_lab:
             args.extend(["--ca-file", str(kube_lab.ca), "--kube-token-file", str(kube_lab.reader_file)])
         worker = subprocess.run(args, capture_output=True, timeout=30)
         assert worker.returncode == 0, worker.stderr.decode(errors="replace")
         receipt = json.loads(worker.stdout)
-        assert receipt["status"] == "REVIEWED" and receipt["schema_version"] == "sre.alert-worker/v2"
+        expected_worker = "sre.alert-worker/v3" if api_mode == "readiness" else "sre.alert-worker/v2"
+        assert receipt["status"] == "REVIEWED" and receipt["schema_version"] == expected_worker
         if kube_reads is not None:
             assert len(kube_reads) == 2
         result = results / delivery.name
@@ -601,6 +603,10 @@ scrape_configs:
             assert hashlib.sha256(raw).hexdigest() == digest
             proof[name] = raw
         proof["worker-receipt.json"] = (result / "receipt.json").read_bytes()
+        assert ("readiness-followup.json" in proof) == (api_mode == "readiness")
+        status = subprocess.run([sys.executable, str(SCRIPT.with_name("alert_status.py")), "--delivery", str(delivery),
+                                 "--results", str(results)], check=True, capture_output=True, timeout=5)
+        assert json.loads(status.stdout)["status"] == "REVIEWED"
         bundle = json.loads(proof["evidence.json"])
         report = json.loads(proof["rca.json"])
         assert bundle["hypotheses"] == []
@@ -615,6 +621,10 @@ scrape_configs:
             assert hypothesis["missing_evidence_ids"] == hypothesis["ambiguous_evidence_ids"] == []
             if api_mode == "readiness":
                 assert "does not establish a readiness probe failure" in hypothesis["statement"]
+                followup = json.loads(proof["readiness-followup.json"])
+                assert followup["status"] == "OBSERVED" and followup["parent_evidence_id"] == kube_id
+                assert len(followup["pods"]) == 2 and all(p["ready_condition"] == "False" for p in followup["pods"])
+                assert followup["root_cause_verified"] is followup["execution_authorized"] is False
         else:
             assert hypotheses == []
         assert report["independently_verified"] is report["execution_authorized"] is False
@@ -678,6 +688,8 @@ scrape_configs:
     mutations = ["bytes", "repinned-recovery", "repinned-fingerprint", "repinned-start-time"]
     if kube_lab:
         mutations.extend(("repinned-kube-fault", "repinned-candidate-omission", "repinned-candidate-promotion"))
+    if api_mode == "readiness":
+        mutations.extend(("repinned-followup-ready", "repinned-followup-identity"))
     for mode in mutations:
         tampered = tmp_path / f"tampered-{mode}"
         shutil.copytree(out, tampered)
@@ -686,9 +698,15 @@ scrape_configs:
             name = "fault-deployment.json"
         if mode.startswith("repinned-candidate-"):
             name = "rca.json"
+        if mode.startswith("repinned-followup-"):
+            name = "readiness-followup.json"
         target = tampered / name
         obj = json.loads(target.read_bytes())
-        if mode == "repinned-candidate-omission":
+        if mode == "repinned-followup-ready":
+            obj["pods"][0]["ready_condition"] = "True"
+        elif mode == "repinned-followup-identity":
+            obj["pods"][0]["uid"] = "unrelated-pod"
+        elif mode == "repinned-candidate-omission":
             obj["hypotheses"] = []
         elif mode == "repinned-candidate-promotion":
             obj["hypotheses"][0]["supplied_status"] = "supported"
@@ -700,12 +718,15 @@ scrape_configs:
             obj[0]["fingerprint"] = "0000000000000000"
         else:
             obj["data"]["result"][0]["value"][1] = "0"
-        target.write_text(json.dumps(obj))
+        if mode.startswith("repinned-followup-"):
+            target.write_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
+        else:
+            target.write_text(json.dumps(obj))
         if mode != "bytes":
             marker = tampered / "manifest.json"
             manifest = json.loads(marker.read_bytes())
             manifest["files"][name] = file_hash(target)
-            if mode.startswith("repinned-candidate-"):
+            if mode.startswith(("repinned-candidate-", "repinned-followup-")):
                 worker_marker = tampered / "worker-receipt.json"
                 worker_receipt = json.loads(worker_marker.read_bytes())
                 worker_receipt["files"][name] = file_hash(target)

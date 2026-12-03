@@ -22,7 +22,7 @@ def assert_status(delivery, results, expected, key):
                'root_cause_verified', 'recovery_verified', 'execution_authorized'))
 
 
-@pytest.mark.parametrize('fault', [None, 'changed', 'investigate', 'review', 'report', 'candidate'])
+@pytest.mark.parametrize('fault', [None, 'changed', 'investigate', 'review', 'report', 'candidate', 'followup'])
 def test_consume(tmp_path, fault):
     spool, results = tmp_path / 'spool', tmp_path / 'results'
     spool.mkdir(mode=0o700)
@@ -43,6 +43,8 @@ evidence = [{'evidence_id': 'a', 'source': 'kubernetes', 'attributes': {
     'desired_replicas': '0', 'ready_replicas': '0', 'generation': '2',
     'observed_generation': '2', 'pods_json': '[]'}},
     {'evidence_id': 'b', 'source': 'prometheus'}]
+if FAULT == 'followup':
+    evidence[0]['attributes'].update(desired_replicas='1', pods_json='[{"uid":"p","name":"pod","phase":"Running"}]')
 bundle = {'incident': incident, 'evidence': evidence, 'hypotheses': [], 'metadata': {'bundle_sha256': 'a'*64}}
 if cmd == 'investigate-alert':
     if FAULT == 'investigate': sys.exit(3)
@@ -58,13 +60,16 @@ elif cmd == 'render-rca':
                    'missing_evidence_ids': [], 'ambiguous_evidence_ids': [], 'references_resolved': True}
                   for h in payload['hypotheses']]
     print(json.dumps({'schema_version': 'rca-report/v1', 'incident': incident, 'evidence': evidence, 'hypotheses': [] if FAULT == 'candidate' else candidates, 'duplicate_evidence_ids': [], 'independently_verified': False, 'execution_authorized': FAULT == 'report'}))
+elif cmd == 'followup-alert-readiness':
+    assert FAULT == 'followup'
+    sys.exit(3)
 else: sys.exit(2)
 ''')
     binary.chmod(0o700)
     args = [sys.executable, str(SCRIPT), '--delivery', str(delivery), '--results', str(results),
             '--native-cli', str(binary), '--rca-cli', str(binary), '--cluster', 'lab',
             '--namespace', 'demo', '--deployment', 'checkout', '--kube-api', 'http://127.0.0.1:1',
-            '--prometheus', 'http://127.0.0.1:2', '--query', 'up']
+            '--prometheus', 'http://127.0.0.1:2', '--query', 'up', '--readiness-followup']
     assert_status(delivery, results, 'UNKNOWN' if fault == 'changed' else 'PENDING', key)
     run = subprocess.run(args, capture_output=True, timeout=15)
     published = results / ('delivery-' + key)

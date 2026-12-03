@@ -77,3 +77,50 @@ provenance: an actor who can replace all artifacts can forge a historical
 receipt. Do not use status or RCA as root-cause confirmation or retry
 authority. The native control-plane lab uses operator-authored Pod objects,
 not actual running workloads; separate live Kind fault acceptance is required.
+
+
+## Optional second read-only round (worker v3)
+
+Append `--readiness-followup` to the worker invocation to permit exactly
+one additional investigation **only** for the `alert-zero-ready-running`
+candidate. The native `followup-alert-readiness` command re-verifies the
+original alert, plan and native evidence against the operator's scope and
+query before making any source requests. It will only use the same
+operator-configured Kubernetes endpoint and CA/token profile.
+
+The second round GETs the Deployment, lists its selector-matched Pods, then
+GETs the Deployment again. It requires the first-round Deployment UID,
+resource version, generation and counters, stable Deployment before/after,
+and matching Pod identities and phases, including namespace and selector
+labels. It rejects incomplete pagination, a stale first round (over two
+minutes), or source denial/drift. It does **not** grant new permissions or
+query Pod logs, secrets, events, other namespaces, or Prometheus.
+
+The new private `readiness-followup.json` records only Pod UID/name/phase,
+resource version and the Ready condition (`True`, `False`, `Unknown` or
+`Missing`), timestamps, and exact parent incident/bundle/evidence binding.
+Full Pod bodies, messages, environment variables and credentials are not
+written into this artifact. Ready is a later observation, not historical
+proof that the condition was identical in the first round. Running Pods
+may be unready for reasons other than probe failure. No ownership,
+Service/EndpointSlice relationship or causal root cause is established.
+
+A successful eligible second round publishes worker receipt v3, includes
+the sixth file digest, and preserves the original RCA and Evidence v1.
+With the flag absent or with no eligible candidate the v2 workflow and
+file set stay unchanged. Failure leaves a durable HOLD claim; never
+automatically retry or clear it. Local status checks the v3 projection;
+use the native offline verifier for exact parent binding and canonical bytes:
+
+```bash
+sre-agent verify-alert-readiness-followup \
+  --alert-file /path/to/alert.json --plan /path/to/plan.json \
+  --bundle /path/to/evidence.json --followup /path/to/readiness-followup.json \
+  --cluster golden-aiops --namespace golden-demo --deployment checkout-api \
+  --expected-query 'max(checkout_request_latency_seconds)'
+```
+
+This verifier makes no network requests. The control-plane producer
+acceptance compares the second-round projection against separate admin
+fixture snapshots. It is not production source attestation or actual
+workload fault/recovery verification.

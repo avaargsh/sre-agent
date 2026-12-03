@@ -72,11 +72,12 @@ def consume(args):
         write(frozen, plan)
         scope = ['--alert-file', alert, '--plan', frozen, '--cluster', args.cluster,
                  '--namespace', args.namespace, '--deployment', args.deployment]
-        profile = ['--kube-api', args.kube_api, '--prometheus', args.prometheus, '--query', args.query]
+        kube_profile = ['--kube-api', args.kube_api]
         for name in ('ca_file', 'kube_token_file'):
             value = getattr(args, name)
             if value is not None:
-                profile.extend(['--' + name.replace('_', '-'), value.absolute()])
+                kube_profile.extend(['--' + name.replace('_', '-'), value.absolute()])
+        profile = [*kube_profile, '--prometheus', args.prometheus, '--query', args.query]
         run(args.native_cli, ['investigate-alert', *scope, *profile, '--out', bundle], stage)
         evidence_raw = read_private(bundle, MAX_OUTPUT)
         run(args.native_cli, ['verify-alert-evidence', *scope, '--bundle', bundle,
@@ -104,7 +105,24 @@ def consume(args):
                                 worker_schema=verify_alert_rca.DIAGNOSTIC_WORKER)
         files = {p.name: sha(content) for p, content in ((alert, raw), (frozen, plan),
                  (bundle, evidence_raw), (review, review_raw), (report, report_raw))}
-        receipt = {'schema_version': verify_alert_rca.DIAGNOSTIC_WORKER, 'status': 'REVIEWED', 'delivery_sha256': key,
+        worker_schema = verify_alert_rca.DIAGNOSTIC_WORKER
+        if args.readiness_followup and [h['hypothesis_id'] for h in projected['hypotheses']] == ['alert-zero-ready-running']:
+            # Only the explicit operator flag and deterministic candidate
+            # permit this bounded second round. Fail closed on drift or denial;
+            # the preexisting durable claim remains for operator inspection.
+            followup = stage / verify_alert_rca.FOLLOWUP_FILE
+            parent = [*scope, '--bundle', bundle, '--expected-query', args.query]
+            run(args.native_cli, ['followup-alert-readiness', *parent, *kube_profile], stage, followup)
+            followup_raw = read_private(followup, 1 << 20)
+            run(args.native_cli, ['verify-alert-readiness-followup', *parent, '--followup', followup], stage)
+            require(read_private(followup, 1 << 20) == followup_raw
+                    and read_private(alert, MAX_ALERT) == raw and read_private(frozen, MAX_PLAN) == plan
+                    and read_private(bundle, MAX_OUTPUT) == evidence_raw and read_private(review, MAX_OUTPUT) == review_raw
+                    and read_private(report, MAX_OUTPUT) == report_raw)
+            verify_alert_rca.check_followup(observation, verify_alert_rca.read(followup))
+            files[followup.name] = sha(followup_raw)
+            worker_schema = verify_alert_rca.FOLLOWUP_WORKER
+        receipt = {'schema_version': worker_schema, 'status': 'REVIEWED', 'delivery_sha256': key,
                    'files': files, 'source_authenticated': False, 'root_cause_verified': False,
                    'recovery_verified': False, 'execution_authorized': False}
         write(stage / 'receipt.json', (json.dumps(receipt, sort_keys=True) + '\n').encode())
@@ -130,6 +148,7 @@ def main():
         parser.add_argument('--' + name, required=True)
     for name in ('ca-file', 'kube-token-file'):
         parser.add_argument('--' + name, type=Path)
+    parser.add_argument('--readiness-followup', action='store_true', help='opt in to one bounded second read-only round for the zero-ready-running candidate')
     args = parser.parse_args()
     try:
         print(json.dumps(consume(args), sort_keys=True))

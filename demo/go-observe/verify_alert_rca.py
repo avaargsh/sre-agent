@@ -4,6 +4,7 @@
 This is a local lab binding, not an independent source or root-cause audit.
 """
 import argparse
+from datetime import datetime, timezone
 import json
 import re
 from pathlib import Path
@@ -17,7 +18,9 @@ def require(condition):
 
 LEGACY_WORKER = 'sre.alert-worker/v1'
 DIAGNOSTIC_WORKER = 'sre.alert-worker/v2'
-WORKER_SCHEMAS = (LEGACY_WORKER, DIAGNOSTIC_WORKER)
+FOLLOWUP_WORKER = 'sre.alert-worker/v3'
+FOLLOWUP_FILE = 'readiness-followup.json'
+WORKER_SCHEMAS = (LEGACY_WORKER, DIAGNOSTIC_WORKER, FOLLOWUP_WORKER)
 
 # Policy v2 is intentionally small: these are investigation candidates, not
 # fault classifications or proof of causation. Never interpret arbitrary
@@ -85,10 +88,13 @@ def expected_projection(bundle, worker_schema):
     require(worker_schema in WORKER_SCHEMAS and bundle['hypotheses'] == [])
     if worker_schema == LEGACY_WORKER:
         return []
+    candidates = diagnostic_hypotheses(bundle)
+    if worker_schema == FOLLOWUP_WORKER:
+        require([item['hypothesis_id'] for item in candidates] == ['alert-zero-ready-running'])
     return [{'hypothesis_id': item['hypothesis_id'], 'statement': item['statement'],
              'supplied_status': 'unverified', 'evidence_ids': item['evidence_ids'],
              'missing_evidence_ids': [], 'ambiguous_evidence_ids': [],
-             'references_resolved': True} for item in diagnostic_hypotheses(bundle)]
+             'references_resolved': True} for item in candidates]
 
 
 def verify(bundle, review, report, *, worker_schema=LEGACY_WORKER):
@@ -108,11 +114,47 @@ def verify(bundle, review, report, *, worker_schema=LEGACY_WORKER):
             and report['independently_verified'] is False
             and report['execution_authorized'] is False)
     require(all(item['references_resolved'] is True for item in report['hypotheses']))
-    if worker_schema == DIAGNOSTIC_WORKER:
+    if worker_schema != LEGACY_WORKER:
         require(set(report) <= {'schema_version', 'incident', 'evidence', 'hypotheses',
                                 'timeline', 'undated_events', 'duplicate_evidence_ids',
                                 'independently_verified', 'execution_authorized'})
 
+
+
+def utc_nanoseconds(value):
+    require(type(value) is str)
+    match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z', value)
+    require(match is not None)
+    stamp = datetime.fromisoformat(match.group(1) + '+00:00')
+    delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 10**9 + int((match.group(2) or '').ljust(9, '0'))
+
+
+def check_followup(bundle, followup):
+    """Local projection check; the native offline verifier also checks exact bytes."""
+    require([h['hypothesis_id'] for h in diagnostic_hypotheses(bundle)] == ['alert-zero-ready-running'])
+    kube = next(item for item in bundle['evidence'] if item['source'] == 'kubernetes')
+    a = kube['attributes']
+    flags = ('source_authenticated', 'root_cause_verified', 'recovery_verified', 'execution_authorized')
+    expected = {
+        'schema_version': 'sre.alert-readiness-followup/v1', 'status': 'OBSERVED',
+        'incident_id': bundle['incident']['incident_id'], 'parent_bundle_sha256': bundle['metadata']['bundle_sha256'],
+        'parent_evidence_id': kube['evidence_id'], 'namespace': a['namespace'], 'deployment': a['deployment'],
+        'deployment_uid': a['uid'], 'deployment_resource_version': a['resource_version'],
+    }
+    require(type(followup) is dict and set(followup) == {*expected, *flags, 'pod_list_resource_version', 'observed_at', 'pods'}
+            and all(followup[k] == v for k, v in expected.items()) and all(followup[k] is False for k in flags))
+    require(0 <= utc_nanoseconds(followup['observed_at']) - utc_nanoseconds(a['observed_at']) <= 120 * 10**9)
+
+    def valid_rv(value):
+        return type(value) is str and 0 < len(value.encode('utf-8')) <= 128 and value.strip() == value
+
+    old = sorted(json.loads(a['pods_json'], object_pairs_hook=unique, parse_constant=reject_constant), key=lambda pod: pod['uid'])
+    require(valid_rv(followup['pod_list_resource_version']) and type(followup['pods']) is list and len(old) == len(followup['pods']))
+    for prior, pod in zip(old, followup['pods'], strict=True):
+        require(type(pod) is dict and set(pod) == {'uid', 'name', 'phase', 'resource_version', 'ready_condition'}
+                and all(pod[k] == prior[k] for k in ('uid', 'name', 'phase'))
+                and valid_rv(pod['resource_version']) and pod['ready_condition'] in ('True', 'False', 'Unknown', 'Missing'))
 
 def unique(pairs):
     obj = {}

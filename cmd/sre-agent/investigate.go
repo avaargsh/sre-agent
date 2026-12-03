@@ -46,22 +46,8 @@ func investigate(args []string,stdout,stderr io.Writer)int{
    return 1
   }
  }
- token:=""
- if *tokenPath!=""{
-  b,err:=boundedCredentialFile(*tokenPath,64*1024)
-  if err!=nil{fmt.Fprintln(stderr,"cannot read Kubernetes token file");return 2}
-  token=strings.TrimSpace(string(b))
-  if token==""{fmt.Fprintln(stderr,"Kubernetes token file is empty");return 2}
- }
- var hc *http.Client
- if *caPath!=""{
-  pem,err:=boundedCredentialFile(*caPath,1024*1024)
-  if err!=nil{fmt.Fprintln(stderr,"cannot read CA file");return 2}
-  roots,err:=x509.SystemCertPool()
-  if err!=nil{fmt.Fprintln(stderr,"cannot read trust store");return 2}
-  if !roots.AppendCertsFromPEM(pem){fmt.Fprintln(stderr,"CA file contains no valid certificates");return 2}
-  hc=&http.Client{Timeout:*timeout,Transport:&http.Transport{TLSClientConfig:&tls.Config{RootCAs:roots,MinVersion:tls.VersionTLS12}}}
- }
+ token,hc,err:=sourceAccess(*tokenPath,*caPath,*timeout)
+ if err!=nil{fmt.Fprintln(stderr,err);return 2}
  ctx,cancel:=context.WithTimeout(context.Background(),*timeout)
  defer cancel()
  raw,err:=observe.Collect(ctx,observe.Config{KubernetesURL:*kube,PrometheusURL:*prom,Namespace:*namespace,
@@ -79,4 +65,27 @@ func investigate(args []string,stdout,stderr io.Writer)int{
  }
  fmt.Fprintln(stdout,*outfile)
  return 0
+}
+
+
+// sourceAccess is shared by both read-only alert investigation rounds.
+// The caller supplies independent endpoint and credential paths.
+func sourceAccess(tokenPath,caPath string,timeout time.Duration)(string,*http.Client,error){
+ token:=""
+ if tokenPath!=""{
+  b,err:=boundedCredentialFile(tokenPath,64*1024)
+  if err!=nil{return "",nil,fmt.Errorf("cannot read Kubernetes token file")}
+  token=strings.TrimSpace(string(b))
+  if token==""{return "",nil,fmt.Errorf("Kubernetes token file is empty")}
+ }
+ var hc *http.Client
+ if caPath!=""{
+  pem,err:=boundedCredentialFile(caPath,1024*1024)
+  if err!=nil{return "",nil,fmt.Errorf("cannot read CA file")}
+  roots,err:=x509.SystemCertPool()
+  if err!=nil{return "",nil,fmt.Errorf("cannot read trust store")}
+  if !roots.AppendCertsFromPEM(pem){return "",nil,fmt.Errorf("CA file contains no valid certificates")}
+  hc=&http.Client{Timeout:timeout,Transport:&http.Transport{TLSClientConfig:&tls.Config{RootCAs:roots,MinVersion:tls.VersionTLS12}}}
+ }
+ return token,hc,nil
 }

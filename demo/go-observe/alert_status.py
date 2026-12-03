@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from alert_webhook import private_dir, read_private, MAX_ALERT, MAX_PLAN
-from verify_alert_rca import unique, reject_constant, verify, WORKER_SCHEMAS
+from verify_alert_rca import unique, reject_constant, verify, WORKER_SCHEMAS, FOLLOWUP_WORKER, FOLLOWUP_FILE, check_followup
 
 FLAGS = ('source_authenticated', 'root_cause_verified', 'recovery_verified', 'execution_authorized')
 LIMITS = {'alert.json': MAX_ALERT, 'plan.json': MAX_PLAN, 'evidence.json': 16 << 20,
@@ -55,10 +55,12 @@ def inspect(delivery, results):
         # to it cannot establish that publication and cleanup finished.
         state = 'HOLD'
     elif published:
-        require(private_dir(dest) and set(p.name for p in dest.iterdir()) == {*LIMITS, 'receipt.json'})
-        files = {name: read_private(dest / name, limit) for name, limit in LIMITS.items()}
+        require(private_dir(dest))
         receipt_raw = read_private(dest / 'receipt.json', 4096)
         receipt = decode(receipt_raw)
+        limits = {**LIMITS, FOLLOWUP_FILE: 1 << 20} if receipt['schema_version'] == FOLLOWUP_WORKER else LIMITS
+        require(set(p.name for p in dest.iterdir()) == {*limits, 'receipt.json'})
+        files = {name: read_private(dest / name, limit) for name, limit in limits.items()}
         require(set(receipt) == {'schema_version', 'status', 'delivery_sha256', 'files', *FLAGS}
                 and receipt['schema_version'] in WORKER_SCHEMAS and receipt['status'] == 'REVIEWED'
                 and receipt['delivery_sha256'] == key and all(receipt[k] is False for k in FLAGS)
@@ -66,9 +68,11 @@ def inspect(delivery, results):
                 and files['alert.json'] == raw and files['plan.json'] == plan)
         review = decode(files['review.json'])
         require(review['raw_alert_sha256'] == sha(raw) and review['plan_file_sha256'] == sha(plan))
-        verify(decode(files['evidence.json']), review, decode(files['rca.json']),
-               worker_schema=receipt['schema_version'])
-        require(all(read_private(dest / name, limit) == files[name] for name, limit in LIMITS.items())
+        bundle = decode(files['evidence.json'])
+        verify(bundle, review, decode(files['rca.json']), worker_schema=receipt['schema_version'])
+        if receipt['schema_version'] == FOLLOWUP_WORKER:
+            check_followup(bundle, decode(files[FOLLOWUP_FILE]))
+        require(all(read_private(dest / name, limit) == files[name] for name, limit in limits.items())
                 and read_private(dest / 'receipt.json', 4096) == receipt_raw)
         state = 'REVIEWED'
     else:

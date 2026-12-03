@@ -123,3 +123,36 @@ def test_candidate_input_rejected(inputs, fault):
         bundle['hypotheses'] = [{'status': 'supported'}]
     with pytest.raises(ValueError):
         load().diagnostic_hypotheses(bundle)
+
+
+@pytest.mark.parametrize('fault', [None, 'parent', 'uid', 'name', 'ready', 'time', 'authority', 'missing', 'version'])
+def test_followup_projection(inputs, fault):
+    bundle, _, _ = inputs
+    bundle['evidence'][0]['attributes'] = {
+        'desired_replicas': '1', 'ready_replicas': '0', 'generation': '2',
+        'observed_generation': '2', 'pods_json': '[{"uid":"p","name":"pod","phase":"Running"}]',
+        'namespace': 'demo', 'deployment': 'checkout', 'uid': 'dep', 'resource_version': '10',
+        'observed_at': '2026-12-03T00:00:00.123456789Z',
+    }
+    followup = {'schema_version': 'sre.alert-readiness-followup/v1', 'status': 'OBSERVED',
+                'incident_id': 'alert-test', 'parent_bundle_sha256': 'a'*64, 'parent_evidence_id': 'obs-k',
+                'namespace': 'demo', 'deployment': 'checkout', 'deployment_uid': 'dep',
+                'deployment_resource_version': '10', 'pod_list_resource_version': '12',
+                'observed_at': '2026-12-03T00:02:00.123456789Z',
+                'pods': [{'uid': 'p', 'name': 'pod', 'phase': 'Running', 'resource_version': '11', 'ready_condition': 'False'}],
+                'source_authenticated': False, 'root_cause_verified': False, 'recovery_verified': False,
+                'execution_authorized': False}
+    if fault == 'parent': followup['parent_evidence_id'] = 'obs-p'
+    elif fault == 'uid': followup['pods'][0]['uid'] = 'other'
+    elif fault == 'name': followup['pods'][0]['name'] = 'other'
+    elif fault == 'ready': followup['pods'][0]['ready_condition'] = 'Maybe'
+    elif fault == 'time': followup['observed_at'] = '2026-12-03T00:02:00.123456790Z'
+    elif fault == 'authority': followup['root_cause_verified'] = True
+    elif fault == 'missing': followup['pods'] = []
+    elif fault == 'version': followup['deployment_resource_version'] = '99'
+    module = load()
+    if fault:
+        with pytest.raises(ValueError):
+            module.check_followup(bundle, followup)
+    else:
+        module.check_followup(bundle, followup)
