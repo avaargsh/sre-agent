@@ -210,3 +210,42 @@ def test_native_verification_and_receipt(proof):
     write(path, changed)
     with pytest.raises(ValueError, match="native replay rejected"):
         oracle.review(proof, UID, SHA, Path(binary).resolve())
+
+
+@pytest.mark.parametrize("restore_original", [True, False])
+def test_native_replay_binds_captured_report_bytes(proof, monkeypatch, restore_original):
+    """A later replacement must not verify a different receipt's bytes."""
+    binary = os.environ.get("SRE_CRASHLOOP_TEST_NATIVE")
+    if not binary:
+        pytest.skip("set SRE_CRASHLOOP_TEST_NATIVE to a built native CLI for integration replay")
+    path = proof / "during/report.json"
+    valid = path.read_bytes()
+    forged = json.loads(valid)
+    forged["assessment"]["reason"] = "invented diagnosis"
+    write(path, forged)
+    invalid = path.read_bytes()
+    if not restore_original:
+        path.write_bytes(valid)
+    raw = (proof / "during/observer.json").read_bytes()
+    real_run = subprocess.run
+    replaced = False
+
+    def replace_during_replay(*args, **kwargs):
+        nonlocal replaced
+        if kwargs.get("input") != raw:
+            return real_run(*args, **kwargs)
+        replaced = True
+        # Swap after the structural receipt was calculated, before native
+        # verification. Restore the wrong original to defeat a final hash-only
+        # recheck in the transient replacement case.
+        path.write_bytes(valid if restore_original else invalid)
+        try:
+            return real_run(*args, **kwargs)
+        finally:
+            if restore_original:
+                path.write_bytes(invalid)
+
+    monkeypatch.setattr(oracle.subprocess, "run", replace_during_replay)
+    with pytest.raises(ValueError, match="native replay rejected|evidence changed during replay"):
+        oracle.review(proof, UID, SHA, Path(binary).resolve(strict=True))
+    assert replaced

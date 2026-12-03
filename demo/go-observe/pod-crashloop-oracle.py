@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 NAMESPACE = "sre-crashloop-lab"
 POD = "recoverable-crash"
@@ -109,7 +110,7 @@ def event_uids(raw, uid):
     return sorted(matches)
 
 
-def phase(path, name, uid):
+def capture_phase(path, name, uid):
     require(name in PHASES, "unknown phase")
     expected = target(uid)
     exact_inventory(path, FILES)
@@ -162,24 +163,36 @@ def phase(path, name, uid):
             and report["source_authenticated"] is False and assessment["root_cause_verified"] is False
             and assessment["recovery_verified"] is False and assessment["status"] == state
             and canonical(assessment["findings"]) == canonical(findings), "native report contradicts independent witness")
-    return {"resource_version": version, "spec_sha256": digest(canonical(spec).encode()),
+    observation = {"resource_version": version, "spec_sha256": digest(canonical(spec).encode()),
             "app_restart_count": app_restarts, "app_container_id": app_id, "witness_container_id": witness_id,
             "backoff_event_uids": backoffs, "sha256": {filename: digest(raw) for filename, raw in evidence.items()}}
+    return observation, evidence
 
 
-def native_verify(native, path, uid, observation):
-    result = subprocess.run([str(native), "verify-pod-report", "--namespace", NAMESPACE, "--pod", POD,
-                             "--uid", uid, "--sha256", observation["sha256"]["observer.json"],
-                             "--report", str(path / "report.json")],
-                            input=read(path / "observer.json"), capture_output=True, timeout=10)
+def phase(path, name, uid):
+    observation, _ = capture_phase(path, name, uid)
+    return observation
+
+
+def native_verify(native, uid, observation, evidence):
+    # The receipt's hashes name this captured byte snapshot, not whatever
+    # files happen to exist by the time the independent process opens them.
+    with tempfile.TemporaryDirectory(prefix="sre-crashloop-replay-") as directory:
+        report_path = Path(directory) / "report.json"
+        report_path.write_bytes(evidence["report.json"])
+        result = subprocess.run([str(native), "verify-pod-report", "--namespace", NAMESPACE, "--pod", POD,
+                                 "--uid", uid, "--sha256", observation["sha256"]["observer.json"],
+                                 "--report", str(report_path)],
+                                input=evidence["observer.json"], capture_output=True, timeout=10)
     require(result.returncode == 0 and result.stdout == b"STRUCTURALLY_LINKED\n", "native replay rejected")
 
 
-def collect_observations(root, uid):
+def capture_observations(root, uid):
     inventory = {p.name for p in root.iterdir()}
     require(not root.is_symlink() and inventory in (set(PHASES), set(PHASES) | {"receipt.json"}),
             "unexpected experiment inventory")
-    observations = {name: phase(root / name, name, uid) for name in PHASES}
+    captures = {name: capture_phase(root / name, name, uid) for name in PHASES}
+    observations = {name: capture[0] for name, capture in captures.items()}
     before, during, after = (observations[name] for name in PHASES)
     require(len({row["resource_version"] for row in observations.values()}) == 3
             and len({row["witness_container_id"] for row in observations.values()}) == 1
@@ -187,14 +200,26 @@ def collect_observations(root, uid):
             and before["app_container_id"] != after["app_container_id"]
             and before["app_restart_count"] < during["app_restart_count"] <= after["app_restart_count"],
             "no stable-witness restart progression")
+    return observations, {name: capture[1] for name, capture in captures.items()}
+
+
+def collect_observations(root, uid):
+    observations, _ = capture_observations(root, uid)
     return observations
 
 
 def review(root, uid, sha, native):
     require(re.fullmatch(r"[a-f0-9]{40}", sha) is not None, "invalid expected checkout")
-    observations = collect_observations(root, uid)
+    observations, snapshots = capture_observations(root, uid)
     for name, observation in observations.items():
-        native_verify(native, root / name, uid, observation)
+        native_verify(native, uid, observation, snapshots[name])
+    # Detect persistent changes during replay before emitting a receipt. The
+    # native check above still uses captured bytes even if a change is transient.
+    for name, evidence in snapshots.items():
+        path = root / name
+        exact_inventory(path, FILES)
+        require(all(read(path / filename) == raw for filename, raw in evidence.items()),
+                "evidence changed during replay")
     receipt = {"schema_version": "sre.crashloop-lab/v1", "git_sha": sha, "target": target(uid),
                "observations": observations, "verdict": "MATCHED_CONTROLLED_CRASHLOOP_RECOVERY",
                "native_reports_replayed": True, "source_authenticated": False,
