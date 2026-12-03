@@ -155,18 +155,23 @@
       "id": "pod-crashloop",
       "title": "Container CrashLoopBackOff",
       "mechanism": "A deliberately failing container process repeatedly exits.",
-      "coverage": "signal_lab",
+      "coverage": "oracle_lab",
       "lab": {
         "workflow": ".github/workflows/go-pod-kind.yml",
         "scripts": [
           "demo/go-observe/pod-kind.sh",
-          "demo/go-observe/pod-events-kind.sh"
+          "demo/go-observe/pod-events-kind.sh",
+          "demo/go-observe/pod-crashloop-kind.sh"
         ],
         "markers": [
           "CrashLoopBackOff",
           "verify-pod-report",
           "BackOff",
-          "verify-events-report"
+          "verify-events-report",
+          "capture_phase before",
+          "capture_phase during",
+          "capture_phase after",
+          "MATCHED_CONTROLLED_CRASHLOOP_RECOVERY"
         ],
         "native_commands": [
           "capture-pod",
@@ -175,10 +180,12 @@
           "capture-events",
           "verify-events-report"
         ],
-        "recovery_scope": "none"
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-crashloop-oracle.py",
+        "fixture": "demo/go-observe/pod-crashloop-fixtures.yaml"
       },
       "dataset": null,
-      "next_gate": "Capture real kubelet waiting state and Event; add an independent fault/recovery Oracle and retained artifact before claiming a diagnostic closure."
+      "next_gate": "Run exact Kind workflow; independently replay stable Pod UID, exit 42, kubelet BackOff, failed in-Pod HTTP probe and recovered app, retaining original artifacts."
     },
     {
       "id": "image-registry-auth",

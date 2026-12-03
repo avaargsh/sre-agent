@@ -31,12 +31,12 @@ fault injection, model inference, training or write authority.
 
 | Source coverage | Cases | What exists |
 | --- | ---: | --- |
-| `oracle_lab` | 6 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial |
-| `signal_lab` | 1 | CrashLoopBackOff/BackOff signals and healthy control; no independent recovery Oracle |
+| `oracle_lab` | 7 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery |
+| `signal_lab` | 0 | No current signal-only case; the CrashLoop case now has an independent Oracle harness |
 | `synthetic` | 7 | Six paired test-only families and one synthetic OOM training family |
 | `planned` | 3 | Container creation error, node disk pressure and liveness restart storm |
 
-Five Oracle lab cases have before/during/after harnesses; the client-DNS
+Six Oracle lab cases have before/during/after harnesses; the client-DNS
 case has paired healthy and faulty clients rather than same-client recovery.
 An executable script may still fail in a real cluster. The audit deliberately
 reports `live_acceptance: NOT_ASSESSED` and `live_verified_case_count: null`,
@@ -52,6 +52,53 @@ as an additional fault case. The audit reuses the Episode loader across
 both files to reject duplicate IDs, cross-split family leakage and exact
 normalized observation leakage; it does not establish semantic near-duplicate
 freedom or independently authenticated provenance.
+
+## Controlled CrashLoopBackOff recovery (source harness)
+
+The `go-pod-kind` workflow runs the existing Pod and Event signal exercises
+and a separate same-Pod recovery experiment. The app serves a known HTTP
+body until the test admin creates an emptyDir sentinel from a stable witness
+container. The app exits with code 42, including on retry while the sentinel
+exists. Removing the sentinel permits kubelet to restart the app; the Pod
+and its witness container must not be replaced.
+
+The restricted observer can GET only the named Pod; it cannot access the
+admin witness, Events, logs, Secrets, or mutations. The harness takes
+admin/observer/admin reads around each witness-side HTTP probe and requires
+the exact same native Pod object at each phase, unchanged Pod spec and
+witness identity across phases, increasing app restart count, replacement
+app container ID, and a kubelet BackOff Event scoped to the app during the
+fault. A successful exec with a failed HTTP probe is distinct from a failed
+exec. Healthy phases require both a ready app and the expected HTTP body.
+The native report is separately verified and continues to make no causal,
+recovery or source-authentication claim.
+
+Run only on a disposable Kind cluster named `sre-pod-diagnosis`:
+
+```bash
+EXPECTED_SHA="$(git rev-parse HEAD)" PROOF_DIR=/tmp/sre-crashloop-proof \
+  bash demo/go-observe/pod-crashloop-kind.sh
+```
+
+The output directory must be new and outside the checkout. The workflow
+retains original per-phase Pod bytes, independent admin Pod/Event bytes,
+probe records and native reports for 14 days. Credentials and the native
+binary are not uploaded. Incomplete runs cannot produce a valid receipt.
+For independent replay, build the native CLI from the exact recorded
+revision, obtain the independently selected Pod UID and SHA from the run log,
+and invoke:
+
+```bash
+python3 demo/go-observe/pod-crashloop-oracle.py verify \
+  --directory /tmp/sre-crashloop-proof --uid "$POD_UID" \
+  --expected-sha "$RUN_SHA" --native "$NATIVE_BINARY"
+```
+
+A matching receipt is a structural check of this controlled lab's evidence,
+not authentication of the run, freshness, a production RCA, permission to
+execute, or proof of general diagnostic capability. The source inventory
+hashes the fixture and independent evaluator; hosted Kind execution and
+independent artifact review are still required for live acceptance.
 
 ## Promotion rules
 

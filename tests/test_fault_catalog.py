@@ -31,6 +31,9 @@ def staged(tmp_path):
         if record["lab"]:
             paths.update(record["lab"]["scripts"])
             paths.add(record["lab"]["workflow"])
+            for field in ("independent_evaluator", "fixture"):
+                if field in record["lab"]:
+                    paths.add(record["lab"][field])
     for rel in paths:
         target = tmp_path / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -45,7 +48,7 @@ def rewrite(root, data):
 def test_inventory_reports_separate_maturity_levels(module):
     report = module.audit(REPO)
     assert report["target_count"] == 17
-    assert report["coverage_counts"] == {"oracle_lab": 6, "signal_lab": 1, "synthetic": 7, "planned": 3}
+    assert report["coverage_counts"] == {"oracle_lab": 7, "signal_lab": 0, "synthetic": 7, "planned": 3}
     assert report["synthetic_holdout_episodes"] == 12
     assert report["synthetic_training_episodes"] == 1
     assert report["unassigned_control_episodes"] == ["synthetic-unresolved-001"]
@@ -135,3 +138,12 @@ def test_ci_publishes_separate_source_audit():
     assert 'python scripts/audit_fault_catalog.py --repo . --expected-sha "${{ github.sha }}"' in workflow
     assert 'name: sre-fault-catalog-${{ matrix.python-version }}-${{ github.sha }}' in workflow
     assert 'Upload source inventory (not live acceptance)' in workflow
+
+
+@pytest.mark.parametrize("field", ["independent_evaluator", "fixture"])
+def test_missing_crashloop_support_rejected(module, staged, field):
+    root, data = staged
+    case = next(row for row in data["cases"] if row["id"] == "pod-crashloop")
+    (root / case["lab"][field]).unlink()
+    with pytest.raises((ValueError, OSError)):
+        module.audit(root)

@@ -1,0 +1,72 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: crashloop-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crashloop-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["recoverable-crash"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crashloop-reader
+subjects:
+  - kind: ServiceAccount
+    name: crashloop-reader
+    namespace: sre-crashloop-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crashloop-reader
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: recoverable-crash
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Always
+  containers:
+    - name: app
+      image: busybox:1.36.1
+      command:
+        - sh
+        - -ec
+        - |
+          if [ -e /control/crash ]; then exit 42; fi
+          mkdir -p /tmp/www
+          printf 'sre-crashloop-ok\n' > /tmp/www/index.html
+          httpd -f -p 8080 -h /tmp/www &
+          server=$!
+          while [ ! -e /control/crash ]; do
+            kill -0 "$server"
+            sleep 1
+          done
+          kill "$server"
+          wait "$server" || true
+          exit 42
+      readinessProbe:
+        httpGet:
+          path: /
+          port: 8080
+        periodSeconds: 1
+        failureThreshold: 1
+      volumeMounts:
+        - name: control
+          mountPath: /control
+    - name: witness
+      image: busybox:1.36.1
+      command: ["sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: control
+          mountPath: /control
+  volumes:
+    - name: control
+      emptyDir: {}

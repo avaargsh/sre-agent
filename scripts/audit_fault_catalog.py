@@ -126,7 +126,10 @@ def audit(repo):
         episodes = []
         if level in ("oracle_lab", "signal_lab"):
             require(row["dataset"] is None, "lab and synthetic labels must not be conflated")
-            lab = fields(row["lab"], ("workflow", "scripts", "markers", "native_commands", "recovery_scope"))
+            lab = row["lab"]
+            base_keys = {"workflow", "scripts", "markers", "native_commands", "recovery_scope"}
+            require(type(lab) is dict and set(lab) in (base_keys, base_keys | {"independent_evaluator", "fixture"}),
+                    "unexpected lab fields")
             workflow = text(lab["workflow"])
             require(workflow.startswith(".github/workflows/") and workflow.endswith(".yml"),
                     "invalid lab workflow")
@@ -147,12 +150,24 @@ def audit(repo):
                 require(f'if args[0] == "{command}"' in native and
                         any(command in content for content in script_texts),
                         "missing registered or invoked native command")
+            external_evaluator = False
+            if "independent_evaluator" in lab:
+                evaluator, fixture = text(lab["independent_evaluator"]), text(lab["fixture"])
+                require(evaluator.startswith("demo/") and evaluator.endswith(".py")
+                        and fixture.startswith("demo/") and fixture.endswith(".yaml")
+                        and any(evaluator in content and fixture in content for content in script_texts),
+                        "missing independent evaluator or fixture invocation")
+                evaluator_text = read(evaluator).decode("utf-8")
+                read(fixture)
+                require("def review(" in evaluator_text and "verify-pod-report" in evaluator_text,
+                        "missing independent replay entrypoint")
+                external_evaluator = True
             if level == "oracle_lab":
-                require(any(cmd.startswith("evaluate-") for cmd in commands)
+                require((external_evaluator or any(cmd.startswith("evaluate-") for cmd in commands))
                         and lab["recovery_scope"] in ("before_during_after", "paired_healthy_control_only"),
                         "oracle lab must declare its evaluator and scope")
             else:
-                require(not any(cmd.startswith("evaluate-") for cmd in commands)
+                require(not external_evaluator and not any(cmd.startswith("evaluate-") for cmd in commands)
                         and lab["recovery_scope"] == "none", "signal-only lab cannot claim recovery")
         elif level == "synthetic":
             require(row["lab"] is None, "synthetic case cannot claim lab")
