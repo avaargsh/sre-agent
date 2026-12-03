@@ -54,3 +54,4 @@ jobs:
           python -m venv "$work/venv"
           "$work/venv/bin/python" -m pip install --no-deps --no-index "$work"/dist/*.whl
           python scripts/verify_installed_endpoint.py --cli "$work/venv/bin/agentic-aiops"
+          python scripts/verify_installed_evaluation.py --cli "$work/venv/bin/agentic-aiops"
