@@ -1,7 +1,8 @@
 """Opt-in native CLI, receiver subprocess, and TLS/HTTP acceptance.
 
 The real-producer test uses actual Prometheus and Alertmanager processes,
-a controlled local scrape target, and synthetic Kubernetes API fixtures.
+a controlled local scrape target, and either HTTP fixtures or a native
+Kubernetes control plane containing operator-authored workload fixtures.
 """
 from contextlib import contextmanager
 import hashlib
@@ -16,11 +17,14 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import urlencode
 
 import pytest
+
+from kube_api_lab import native_kube_lab
 
 SCRIPT = Path(__file__).resolve().parents[1] / "demo/go-observe/alert_webhook.py"
 NATIVE = os.environ.get("SRE_ALERT_WEBHOOK_CLI")
@@ -30,6 +34,7 @@ QUERY = "max(checkout_request_latency_seconds)"
 ALERTMANAGER = os.environ.get("SRE_ALERTMANAGER_BIN")
 PROMETHEUS = os.environ.get("SRE_PROMETHEUS_BIN")
 RCA_CLI = os.environ.get("SRE_ALERT_RCA_CLI")
+KUBE_BINS = tuple(os.environ.get(name) for name in ("SRE_KUBE_APISERVER_BIN", "SRE_ETCD_BIN", "SRE_KUBECTL_BIN"))
 RAW = b'''{
  "version":"4","status":"firing","groupKey":"g1",
  "commonLabels":{"cluster":"lab-a","namespace":"golden-demo","deployment":"checkout-api","alertname":"CheckoutLatency","severity":"sev2"},
@@ -394,7 +399,7 @@ def file_hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def write_producer_proof(path, files, *, delivery_sha, http_statuses):
+def write_producer_proof(path, files, *, delivery_sha, http_statuses, api_mode):
     """Publish only after complete live producer, fault, RCA and recovery checks."""
     path = Path(path)
     # The directory is an operator-owned, new output path. No overwrite, no
@@ -427,18 +432,41 @@ def write_producer_proof(path, files, *, delivery_sha, http_statuses):
         "execution_authorized": False,
         "files": hashes,
     }
+    if api_mode != "fixture":
+        receipt.update(schema_version="sre.real-producer-lab/v2", synthetic_kubernetes=False,
+                       synthetic_workload_fixture=True, kubernetes_control_plane=True,
+                       kubelet=False, controller_manager=False, scenario=api_mode)
+        receipt["binaries"].update({name: {"sha256": file_hash(binary)}
+                                    for name, binary in zip(("kube_apiserver", "etcd", "kubectl"), KUBE_BINS, strict=True)})
     with (path / "manifest.json").open("x") as stream:
         json.dump(receipt, stream, indent=2, sort_keys=True)
         stream.write("\n")
     print("real producer acceptance:", json.dumps(receipt, sort_keys=True))
 
 
+@pytest.fixture
+def kube_lab(request, tmp_path, api_mode):
+    if api_mode == "fixture":
+        yield None
+    else:
+        # Destroy bootstrap keys, token files and etcd storage once the
+        # private subprocesses exit; never add them to exported proof.
+        with tempfile.TemporaryDirectory(prefix="kube-", dir=tmp_path) as private:
+            with native_kube_lab(Path(private) / "lab", SCRIPT.parents[2], *KUBE_BINS) as lab:
+                yield lab
+
+
+@pytest.mark.parametrize("api_mode", [
+    "fixture",
+    *[pytest.param(mode, marks=pytest.mark.skipif(not all(KUBE_BINS), reason="requires native apiserver, etcd and kubectl"))
+      for mode in ("scale-zero", "readiness")],
+])
 @pytest.mark.skipif(not (ALERTMANAGER and PROMETHEUS and RCA_CLI), reason="requires real Prometheus/Alertmanager binaries and installed RCA CLI")
-def test_real_alertmanager_prometheus_rule_to_worker_rca(receiver, tmp_path, sources, scrape_target):
+def test_real_alertmanager_prometheus_rule_to_worker_rca(receiver, tmp_path, request, scrape_target, api_mode, kube_lab):
     """No direct /api/v2/alerts injection: a real scrape failure fires a rule."""
     webhook_port, spool, pki = receiver
     target_port, failed = scrape_target
-    kube_url, kube_reads = sources
+    kube_url, kube_reads = request.getfixturevalue("sources") if kube_lab is None else (kube_lab.url, None)
     am_port, prom_port = free_port(), free_port()
     assert am_port != prom_port
     am = tmp_path / "alertmanager"
@@ -534,6 +562,8 @@ scrape_configs:
         proof["healthy-alerts.json"] = wait_json(prom_port, "/api/v1/alerts", lambda obj: not obj["data"]["alerts"])
         assert not list(spool.iterdir())
 
+        if kube_lab:
+            kube_lab.fault(api_mode)
         failed.set()
         statuses.append(http_get(target_port, "/metrics")[0])
         proof["fault-query.json"] = wait_json(prom_port, query_path, up_is(0))
@@ -557,9 +587,14 @@ scrape_configs:
                 "--results", str(results), "--native-cli", str(Path(NATIVE).resolve()),
                 "--rca-cli", str(Path(RCA_CLI).absolute()), *TARGET, "--kube-api", kube_url,
                 "--prometheus", f"http://127.0.0.1:{prom_port}", "--query", query]
-        receipt = json.loads(subprocess.run(args, check=True, capture_output=True, timeout=30).stdout)
+        if kube_lab:
+            args.extend(["--ca-file", str(kube_lab.ca), "--kube-token-file", str(kube_lab.reader_file)])
+        worker = subprocess.run(args, capture_output=True, timeout=30)
+        assert worker.returncode == 0, worker.stderr.decode(errors="replace")
+        receipt = json.loads(worker.stdout)
         assert receipt["status"] == "REVIEWED"
-        assert len(kube_reads) == 2
+        if kube_reads is not None:
+            assert len(kube_reads) == 2
         result = results / delivery.name
         for name, digest in receipt["files"].items():
             raw = (result / name).read_bytes()
@@ -574,8 +609,13 @@ scrape_configs:
         samples = json.loads(attrs["samples_json"])
         assert len(samples) == 1 and float(samples[0]["value"]) == 0
         assert all(receipt[key] is False for key in ("source_authenticated", "root_cause_verified", "recovery_verified", "execution_authorized"))
-        assert subprocess.run(args, capture_output=True, timeout=10).returncode == 3 and len(kube_reads) == 2
+        assert subprocess.run(args, capture_output=True, timeout=10).returncode == 3
+        if kube_reads is not None:
+            assert len(kube_reads) == 2
 
+        if kube_lab:
+            kube_lab.recover(api_mode)
+            proof.update(kube_lab.proof)
         failed.clear()
         statuses.append(http_get(target_port, "/metrics")[0])
         proof["recovered-query.json"] = wait_json(prom_port, query_path, up_is(1))
@@ -583,8 +623,12 @@ scrape_configs:
         proof["alertmanager-resolved.json"] = wait_json(am_port, "/api/v2/alerts", lambda obj: not am_active(obj))
         assert statuses == [200, 503, 200]
         assert len(list(spool.glob("delivery-*"))) == 1
-    out = Path(os.environ.get("SRE_ALERT_REAL_PROOF", str(tmp_path / "proof")))
-    write_producer_proof(out, proof, delivery_sha=receipt["delivery_sha256"], http_statuses=statuses)
+    if kube_lab:
+        root = os.environ.get("SRE_ALERT_KUBE_PROOF_ROOT")
+        out = Path(root) / api_mode if root else tmp_path / "proof"
+    else:
+        out = Path(os.environ.get("SRE_ALERT_REAL_PROOF", str(tmp_path / "proof")))
+    write_producer_proof(out, proof, delivery_sha=receipt["delivery_sha256"], http_statuses=statuses, api_mode=api_mode)
     expected = subprocess.check_output(["git", "-C", str(SCRIPT.parents[2]), "rev-parse", "HEAD"], text=True).strip()
     verifier = [sys.executable, str(SCRIPT.with_name("verify_real_producer_proof.py")),
                 "--native-cli", str(Path(NATIVE).resolve()), "--expected-sha", expected]
@@ -593,13 +637,44 @@ scrape_configs:
     assert check["status"] == "STRUCTURALLY_LINKED" and check["production_eligible"] is False
     # Fresh independent verifier subprocess rejects both a byte mutation and
     # a self-rehashed but contradictory recovery observation.
-    for mode in ("bytes", "repinned-recovery", "repinned-fingerprint"):
+    # API timestamps may spell the same value with different trailing zeros.
+    # Exercise that equivalence deterministically even when live timestamps
+    # happen not to end in zero.
+    equivalent = tmp_path / "equivalent-timestamp"
+    shutil.copytree(out, equivalent)
+    target = equivalent / "alertmanager-firing.json"
+    obj = json.loads(target.read_bytes())
+    stamp = obj[0]["startsAt"]
+    assert stamp.endswith("Z")
+    if "." in stamp:
+        shorter = stamp[:-1].rstrip("0").rstrip(".") + "Z"
+        stamp = shorter if shorter != stamp else stamp[:-1] + "0Z"
+    else:
+        stamp = stamp[:-1] + ".000Z"
+    obj[0]["startsAt"] = stamp
+    target.write_text(json.dumps(obj))
+    marker = equivalent / "manifest.json"
+    manifest = json.loads(marker.read_bytes())
+    manifest["files"][target.name] = file_hash(target)
+    marker.write_text(json.dumps(manifest))
+    assert subprocess.run([*verifier, "--proof", str(equivalent)], capture_output=True, timeout=20).returncode == 0
+
+    mutations = ["bytes", "repinned-recovery", "repinned-fingerprint", "repinned-start-time"]
+    if kube_lab:
+        mutations.append("repinned-kube-fault")
+    for mode in mutations:
         tampered = tmp_path / f"tampered-{mode}"
         shutil.copytree(out, tampered)
-        name = "recovered-query.json" if mode != "repinned-fingerprint" else "alertmanager-firing.json"
+        name = "alertmanager-firing.json" if mode in ("repinned-fingerprint", "repinned-start-time") else "recovered-query.json"
+        if mode == "repinned-kube-fault":
+            name = "fault-deployment.json"
         target = tampered / name
         obj = json.loads(target.read_bytes())
-        if mode == "repinned-fingerprint":
+        if mode == "repinned-kube-fault":
+            obj["status"]["readyReplicas"] = 2
+        elif mode == "repinned-start-time":
+            obj[0]["startsAt"] = "2000-01-01T00:00:00Z"
+        elif mode == "repinned-fingerprint":
             obj[0]["fingerprint"] = "0000000000000000"
         else:
             obj["data"]["result"][0]["value"][1] = "0"
@@ -611,4 +686,4 @@ scrape_configs:
             marker.write_text(json.dumps(manifest))
         rejected = subprocess.run([*verifier, "--proof", str(tampered)], capture_output=True, timeout=20)
         assert rejected.returncode == 3 and not rejected.stdout
-    print("PASS offline producer evidence review and three negative cases")
+    print(f"PASS offline producer evidence review and {len(mutations)} negative cases")

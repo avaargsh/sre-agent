@@ -121,7 +121,7 @@ SRE_ALERT_RCA_CLI=/secure/venv/bin/agentic-aiops \
 SRE_ALERTMANAGER_BIN=/secure/alertmanager-0.28.1/alertmanager \
 SRE_PROMETHEUS_BIN=/secure/prometheus-3.5.0/prometheus \
 SRE_ALERT_REAL_PROOF=/tmp/sre-real-producer-proof \
-  python -m pytest -v tests/test_alert_webhook_native.py -k real_alertmanager
+  python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and fixture'
 ```
 
 The Go contract workflow requires both checks on its exact event commit.
@@ -160,3 +160,47 @@ Kubernetes scale-zero or readiness fault, a verified production RCA or
 authorization. The receiver has a socket inactivity timeout, not a hard
 total request deadline, and the single worker can be delayed by a slow
 client. Production exposure and lifecycle orchestration remain out of scope.
+
+### Native Kubernetes API control-plane lab
+
+The same producer/worker chain can also run against an actual Kubernetes
+v1.34.1 API server backed by etcd v3.6.4, without Docker. CI checks the
+release binary/archive SHA-256 values, starts a fresh loopback-only API
+server with TLS and RBAC, applies the repository read-only Role/RoleBinding,
+and issues a ten-minute ServiceAccount token. The lab tests the Deployment
+and Pod read permissions and denial of Secrets, cross-namespace reads,
+scale writes and anonymous access. It never uses ambient cluster credentials.
+
+With the preceding native CLI and real producer environment variables set,
+use the additional pinned binaries and a new private output root:
+
+```bash
+export SRE_KUBE_APISERVER_BIN=/secure/kube-apiserver
+export SRE_ETCD_BIN=/secure/etcd
+export SRE_KUBECTL_BIN=/secure/kubectl
+export SRE_ALERT_KUBE_PROOF_ROOT=/tmp/sre-kube-proof
+mkdir -m 700 "$SRE_ALERT_KUBE_PROOF_ROOT"
+python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and not fixture'
+for scenario in scale-zero readiness; do
+  python demo/go-observe/verify_real_producer_proof.py \
+    --proof "$SRE_ALERT_KUBE_PROOF_ROOT/$scenario" --native-cli "$SRE_ALERT_WEBHOOK_CLI" \
+    --expected-sha "$(git rev-parse HEAD)"
+done
+```
+
+Each v2 proof contains the actual API responses with Deployment UID,
+resource versions, generations, Pod UIDs and readiness conditions before,
+during and after the operator-authored transition; an independent offline
+check binds the fault snapshot to the worker's collected Kubernetes evidence.
+The two cases require (desired, ready) sequences of (2,2), (0,0), (2,2)
+and (2,2), (2,0), (2,2), respectively. The local metrics target is toggled
+separately, as in the v1 proof.
+
+**This is real control-plane and authorization testing, not live workload
+fault reproduction.** There is no kubelet, scheduler or controller manager;
+the lab operator creates/deletes Pod objects and writes their status. The
+scrape target is not a Kubernetes Service. Do not treat these fixture
+transitions as a causal dataplane failure or evidence of actual workload
+recovery. The existing `go-endpoint-kind` job remains the separate live
+workload acceptance gate. All source authentication, verified root cause,
+production recovery and execution authorization claims remain false.

@@ -1,0 +1,233 @@
+"""Disposable native Kubernetes control-plane lab; no kubelet or controllers.
+
+The test operator creates/updates workload objects and their status. They are
+NOT running Pods. Never accept a caller's kubeconfig, cluster or credentials.
+"""
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import subprocess
+import time
+from urllib.parse import urlencode
+
+NS = "golden-demo"
+DEPLOY = f"/apis/apps/v1/namespaces/{NS}/deployments/checkout-api"
+PODS = f"/api/v1/namespaces/{NS}/pods"
+SELECTED = PODS + "?" + urlencode({"labelSelector": "app=checkout-api"})
+SA = "sre-agent-reader"
+
+
+def private_write(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(data)
+
+
+def ports(count):
+    with contextlib.ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+
+
+@contextlib.contextmanager
+def process(argv, log):
+    with log.open("wb") as stream:
+        child = subprocess.Popen(argv, stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            yield child
+            assert child.poll() is None
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+            print(log.name, log.read_bytes()[-6000:].decode(errors="replace"))
+
+
+def wait_ready(child, probe, name):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        assert child.poll() is None, f"{name} exited"
+        try:
+            if probe():
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(0.25)
+    raise AssertionError(f"{name} not ready")
+
+
+class KubeLab:
+    def __init__(self, port, ca, admin, kubectl, config, reader_file):
+        self.port, self.ca, self.admin = port, ca, admin
+        self.kubectl, self.config, self.reader_file = kubectl, config, reader_file
+        self.url = f"https://127.0.0.1:{port}"
+        self.ctx = ssl.create_default_context(cafile=ca)
+        self.reader = None
+        self.proof = {}
+
+    def request(self, method, path, *, token=None, obj=None, patch=False):
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=10, context=self.ctx)
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        body = None
+        if obj is not None:
+            body = json.dumps(obj).encode()
+            headers["Content-Type"] = "application/merge-patch+json" if patch else "application/json"
+        try:
+            conn.request(method, path, body, headers)
+            res = conn.getresponse()
+            raw = res.read((2 << 20) + 1)
+            assert len(raw) <= 2 << 20
+            return res.status, raw
+        finally:
+            conn.close()
+
+    def admin_request(self, method, path, obj=None, patch=False):
+        code, raw = self.request(method, path, token=self.admin, obj=obj, patch=patch)
+        assert code in (200, 201, 202), (method, path, code)
+        return raw
+
+    def kube(self, *args):
+        return subprocess.check_output([self.kubectl, "--kubeconfig", str(self.config),
+                                        "--request-timeout=15s", *args], timeout=25)
+
+    def setup(self, repo):
+        self.admin_request("POST", "/api/v1/namespaces", {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NS}})
+        self.kube("apply", "-f", str(repo / "demo/go-observe/sre-agent-readonly-rbac.yaml"))
+        self.reader = self.kube("-n", NS, "create", "token", SA, "--duration=10m").decode().strip()
+        assert self.reader
+        private_write(self.reader_file, self.reader + "\n")
+        self.admin_request("POST", f"/apis/apps/v1/namespaces/{NS}/deployments", {
+            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "checkout-api"},
+            "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "checkout-api"}},
+                     "template": {"metadata": {"labels": {"app": "checkout-api"}}, "spec": {
+                         "containers": [{"name": "checkout", "image": "invalid.local/never-run"}]}}}
+        })
+        self.make_pods()
+        self.status(2)
+        self.prove_rbac()
+
+    def prove_rbac(self):
+        checks = {
+            "read_deployment": (self.reader, "GET", DEPLOY, None, 200),
+            "list_pods": (self.reader, "GET", SELECTED, None, 200),
+            "read_secrets": (self.reader, "GET", f"/api/v1/namespaces/{NS}/secrets", None, 403),
+            "scale_write": (self.reader, "PATCH", DEPLOY + "/scale", {"spec": {"replicas": 2}}, 403),
+            "cross_namespace": (self.reader, "GET", "/api/v1/namespaces/default/pods", None, 403),
+            "anonymous": (None, "GET", DEPLOY, None, 401),
+        }
+        codes = {}
+        for name, (token, method, path, obj, expected) in checks.items():
+            code, _ = self.request(method, path, token=token, obj=obj, patch=method == "PATCH")
+            assert code == expected, (name, code)
+            codes[name] = code
+        self.proof["rbac.json"] = json.dumps(codes, sort_keys=True).encode()
+
+    def pod_status(self, name, ready):
+        self.admin_request("PATCH", PODS + "/" + name + "/status", {
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}
+        }, patch=True)
+
+    def make_pods(self):
+        for i in range(2):
+            name = f"checkout-fixture-{i}"
+            self.admin_request("POST", PODS, {"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "labels": {"app": "checkout-api"}},
+                "spec": {"serviceAccountName": SA, "automountServiceAccountToken": False,
+                         "containers": [{"name": "checkout", "image": "invalid.local/never-run"}]}})
+            self.pod_status(name, True)
+
+    def status(self, ready):
+        dep = json.loads(self.admin_request("GET", DEPLOY))
+        desired = dep["spec"]["replicas"]
+        self.admin_request("PATCH", DEPLOY + "/status", {"status": {
+            "observedGeneration": dep["metadata"]["generation"], "replicas": desired,
+            "readyReplicas": ready, "availableReplicas": ready,
+        }}, patch=True)
+
+    def snapshot(self, phase):
+        self.proof[f"{phase}-deployment.json"] = self.admin_request("GET", DEPLOY)
+        self.proof[f"{phase}-pods.json"] = self.admin_request("GET", SELECTED)
+
+    def fault(self, mode):
+        self.snapshot("before")
+        if mode == "scale-zero":
+            self.admin_request("PATCH", DEPLOY, {"spec": {"replicas": 0}}, patch=True)
+            for i in range(2):
+                self.admin_request("DELETE", PODS + f"/checkout-fixture-{i}", {"gracePeriodSeconds": 0})
+        else:
+            for i in range(2):
+                self.pod_status(f"checkout-fixture-{i}", False)
+        self.status(0)
+        self.snapshot("fault")
+
+    def recover(self, mode):
+        if mode == "scale-zero":
+            self.admin_request("PATCH", DEPLOY, {"spec": {"replicas": 2}}, patch=True)
+            self.make_pods()
+        else:
+            for i in range(2):
+                self.pod_status(f"checkout-fixture-{i}", True)
+        self.status(2)
+        self.snapshot("after")
+
+
+@contextlib.contextmanager
+def native_kube_lab(root, repo, apiserver, etcd, kubectl):
+    root.mkdir(mode=0o700)
+    api_port, client_port, peer_port = ports(3)
+    ca, key, sa = root / "server.pem", root / "server.key", root / "service-account.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=lab-api", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", key, "-out", ca],
+                   check=True, capture_output=True, timeout=20)
+    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", sa],
+                   check=True, capture_output=True, timeout=20)
+    key.chmod(0o600)
+    sa.chmod(0o600)
+    admin = secrets.token_hex(32)
+    auth, config, reader_file = root / "auth.csv", root / "admin.json", root / "reader.token"
+    private_write(auth, f'{admin},lab-admin,lab-admin,system:masters\n')
+    url = f"https://127.0.0.1:{api_port}"
+    private_write(config, json.dumps({"apiVersion": "v1", "kind": "Config",
+        "clusters": [{"name": "lab", "cluster": {"server": url, "certificate-authority": str(ca)}}],
+        "users": [{"name": "admin", "user": {"token": admin}}],
+        "contexts": [{"name": "lab", "context": {"cluster": "lab", "user": "admin"}}],
+        "current-context": "lab"}))
+    client, peer = f"http://127.0.0.1:{client_port}", f"http://127.0.0.1:{peer_port}"
+    etcd_args = [str(etcd), f"--data-dir={root / 'etcd'}", f"--listen-client-urls={client}",
+                 f"--advertise-client-urls={client}", f"--listen-peer-urls={peer}",
+                 f"--initial-advertise-peer-urls={peer}", f"--initial-cluster=default={peer}"]
+    api_args = [str(apiserver), f"--etcd-servers={client}", "--bind-address=127.0.0.1",
+                "--advertise-address=127.0.0.1", f"--secure-port={api_port}", "--authorization-mode=RBAC",
+                "--anonymous-auth=false", f"--token-auth-file={auth}", f"--tls-cert-file={ca}",
+                f"--tls-private-key-file={key}", "--service-cluster-ip-range=10.96.0.0/24",
+                f"--service-account-issuer={url}", f"--service-account-key-file={sa}",
+                f"--service-account-signing-key-file={sa}", f"--cert-dir={root / 'certs'}"]
+    lab = KubeLab(api_port, ca, admin, str(kubectl), config, reader_file)
+    def etcd_health():
+        conn = http.client.HTTPConnection("127.0.0.1", client_port, timeout=3)
+        try:
+            conn.request("GET", "/health")
+            res = conn.getresponse()
+            return res.status == 200 and json.loads(res.read())["health"] == "true"
+        finally:
+            conn.close()
+    with process(etcd_args, root / "etcd.log") as db:
+        wait_ready(db, etcd_health, "etcd")
+        with process(api_args, root / "apiserver.log") as api:
+            wait_ready(api, lambda: lab.request("GET", "/readyz", token=admin)[0] == 200, "apiserver")
+            lab.setup(repo)
+            yield lab

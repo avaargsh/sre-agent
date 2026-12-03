@@ -73,7 +73,7 @@ jobs:
           SRE_ALERTMANAGER_BIN="$RUNNER_TEMP/sre-producers/alertmanager-0.28.1.linux-amd64/alertmanager" \
           SRE_PROMETHEUS_BIN="$RUNNER_TEMP/sre-producers/prometheus-3.5.0.linux-amd64/prometheus" \
           SRE_ALERT_REAL_PROOF="$RUNNER_TEMP/sre-real-producer-proof" \
-            python -m pytest -v tests/test_alert_webhook_native.py -k real_alertmanager \
+            python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and fixture' \
               | tee "$RUNNER_TEMP/sre-exact-go/alertmanager-producer.log"
           test -f "$RUNNER_TEMP/sre-real-producer-proof/manifest.json"
           python demo/go-observe/verify_real_producer_proof.py \
@@ -87,6 +87,50 @@ jobs:
           path: |
             ${{ runner.temp }}/sre-real-producer-proof/
             ${{ runner.temp }}/sre-exact-go/sre-agent
+          if-no-files-found: error
+      - name: Fetch checksum-pinned native Kubernetes control-plane lab binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/sre-kube-lab"
+          cd "$RUNNER_TEMP/sre-kube-lab"
+          for bin in kube-apiserver kubectl; do
+            curl --fail --location --retry 3 --max-time 180 --output "$bin" "https://dl.k8s.io/release/v1.34.1/bin/linux/amd64/$bin"
+          done
+          curl --fail --location --retry 3 --max-time 180 --output etcd-v3.6.4-linux-amd64.tar.gz \
+            https://github.com/etcd-io/etcd/releases/download/v3.6.4/etcd-v3.6.4-linux-amd64.tar.gz
+          printf '%s  %s\n' \
+            a170577ea20f8c37a522114a259c36ec4ed397482d8f282c265248dedf2216c3 kube-apiserver \
+            7721f265e18709862655affba5343e85e1980639395d5754473dafaadcaa69e3 kubectl \
+            4d5f3101daa534e45ccaf3eec8d21c19b7222db377bcfd5e5a9144155238c105 etcd-v3.6.4-linux-amd64.tar.gz \
+            | sha256sum -c -
+          chmod 700 kube-apiserver kubectl
+          tar -xzf etcd-v3.6.4-linux-amd64.tar.gz etcd-v3.6.4-linux-amd64/etcd
+      - name: Native Kubernetes HTTPS and RBAC with real alert producers (workload fixtures, no kubelet)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/sre-kube-proof"
+          export SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent"
+          export SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops"
+          export SRE_ALERTMANAGER_BIN="$RUNNER_TEMP/sre-producers/alertmanager-0.28.1.linux-amd64/alertmanager"
+          export SRE_PROMETHEUS_BIN="$RUNNER_TEMP/sre-producers/prometheus-3.5.0.linux-amd64/prometheus"
+          export SRE_KUBE_APISERVER_BIN="$RUNNER_TEMP/sre-kube-lab/kube-apiserver"
+          export SRE_ETCD_BIN="$RUNNER_TEMP/sre-kube-lab/etcd-v3.6.4-linux-amd64/etcd"
+          export SRE_KUBECTL_BIN="$RUNNER_TEMP/sre-kube-lab/kubectl"
+          export SRE_ALERT_KUBE_PROOF_ROOT="$RUNNER_TEMP/sre-kube-proof"
+          python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and not fixture' \
+            | tee "$RUNNER_TEMP/sre-exact-go/kube-producer.log"
+          for scenario in scale-zero readiness; do
+            python demo/go-observe/verify_real_producer_proof.py \
+              --proof "$SRE_ALERT_KUBE_PROOF_ROOT/$scenario" --native-cli "$SRE_ALERT_WEBHOOK_CLI" \
+              --expected-sha "${{ github.sha }}"
+          done | tee "$RUNNER_TEMP/sre-exact-go/kube-producer-review.log"
+      - name: Upload native control-plane proof (not running workload evidence)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-control-plane-producer-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-kube-proof/
           if-no-files-found: error
       - name: Build and install smoke-test Linux amd64 readonly preview
         shell: bash
