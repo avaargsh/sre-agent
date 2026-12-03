@@ -135,6 +135,7 @@ jobs:
           export SRE_ALERT_SERVICE_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/service"
           export SRE_ALERT_TOPOLOGY_REPORT="$SRE_ALERT_KUBE_PROOF_ROOT/topology-report.json"
           export SRE_ALERT_WORKER_TOPOLOGY_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/worker-v4"
+          export SRE_ALERT_EVENT_SUPPLEMENT_PROOF="$RUNNER_TEMP/sre-event-supplement-proof"
           python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and not fixture' \
             | tee "$RUNNER_TEMP/sre-exact-go/kube-producer.log"
           for scenario in scale-zero readiness; do
@@ -161,6 +162,22 @@ jobs:
             --service-uid "$service_uid" --expected-target-port 8080 --expected-selector app=checkout-api \
             > "$RUNNER_TEMP/sre-exact-go/worker-topology-review.json"
           cmp "$RUNNER_TEMP/sre-exact-go/worker-topology-review.json" "${results[0]}/topology-report.json"
+          event_pin="$(cat "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/pins.sha256")"
+          python demo/go-observe/render_alert_event_report.py \
+            --worker-result "${results[0]}" --native-cli "$SRE_ALERT_WEBHOOK_CLI" \
+            --cluster lab-a --namespace golden-demo --deployment checkout-api \
+            --expected-query 'max(up{job="checkout-lab"})' --service checkout-api \
+            --service-uid "$service_uid" --expected-target-port 8080 --expected-selector app=checkout-api \
+            --event-dir "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/events" \
+            --event-pins "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/pins.json" --event-pins-sha256 "$event_pin" \
+            > "$RUNNER_TEMP/sre-exact-go/event-supplement-review.json"
+          cmp "$RUNNER_TEMP/sre-exact-go/event-supplement-review.json" "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/supplement.json"
+      - name: Upload synthetic Event supplement proof (not live Event capture)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-event-supplement-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-event-supplement-proof/
+          if-no-files-found: error
       - name: Upload native control-plane proof (not running workload evidence)
         uses: actions/upload-artifact@v4
         with:

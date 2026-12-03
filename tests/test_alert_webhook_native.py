@@ -747,6 +747,67 @@ scrape_configs:
                 assert joined["candidate"]["supplied_status"] == "unverified"
                 assert all(joined[key] is False for key in ("source_authenticated", "root_cause_verified",
                            "recovery_verified", "execution_authorized", "independently_verified"))
+                # Synthetic EventLists pinned to actual reviewed Pod identities,
+                # not live kubelet-generated events or an independent fault oracle.
+                event_proof = tmp_path / "event-supplement"
+                event_dir = event_proof / "events"
+                event_proof.mkdir(mode=0o700)
+                event_dir.mkdir(mode=0o700)
+                pins = {"schema_version": "sre.alert-event-pins/v1", "namespace": "golden-demo",
+                        "incident_id": joined["incident_id"], "delivery_sha256": joined["delivery_sha256"],
+                        "parent_bundle_sha256": joined["parent_bundle_sha256"], "pods": []}
+                for i, pod in enumerate(joined["pods"]):
+                    name, uid = pod["pod_name"], pod["pod_uid"]
+                    items = [{"metadata": {"uid": "synthetic-event-0", "namespace": "golden-demo"},
+                              "involvedObject": {"apiVersion": "v1", "kind": "Pod", "namespace": "golden-demo",
+                                                 "name": name, "uid": uid},
+                              "type": "Warning", "reason": "Unhealthy", "message": "synthetic test fixture"}] if i == 0 else []
+                    source = json.dumps({"apiVersion": "v1", "kind": "EventList",
+                                         "metadata": {"resourceVersion": "7"}, "items": items}, sort_keys=True).encode()
+                    digest = hashlib.sha256(source).hexdigest()
+                    (event_dir / f"pod-{i}.raw.json").write_bytes(source)
+                    projected = subprocess.run([NATIVE, "replay-events", "--namespace", "golden-demo",
+                                                "--pod", name, "--uid", uid, "--sha256", digest],
+                                               input=source, capture_output=True, check=True, timeout=15).stdout
+                    (event_dir / f"pod-{i}.report.json").write_bytes(projected)
+                    pins["pods"].append({"name": name, "uid": uid, "raw_sha256": digest})
+                pin_file = event_proof / "pins.json"
+                pin_file.write_text(json.dumps(pins, sort_keys=True) + "\n")
+                pin = file_hash(pin_file)
+                (event_proof / "pins.sha256").write_text(pin + "\n")
+                event_args = [sys.executable, str(SCRIPT.with_name("render_alert_event_report.py")),
+                              "--worker-result", str(integrated_result), "--native-cli", str(Path(NATIVE).resolve()),
+                              "--expected-query", query, *selection, *TARGET, "--event-dir", str(event_dir),
+                              "--event-pins", str(pin_file), "--event-pins-sha256", pin]
+                event_report = subprocess.check_output(event_args, timeout=90)
+                reviewed_events = json.loads(event_report)
+                assert reviewed_events["schema_version"] == "sre.alert-event-supplement/v1"
+                assert reviewed_events["status"] == "STRUCTURALLY_LINKED" and reviewed_events["topology_report"] == joined
+                assert reviewed_events["worker_receipt_sha256"] == file_hash(integrated_result / "receipt.json")
+                assert reviewed_events["topology_report_sha256"] == file_hash(integrated_result / "topology-report.json")
+                assert reviewed_events["event_evidence"]["warning_event_count"] == 1
+                assert [row["event_count"] for row in reviewed_events["event_evidence"]["pods"]] == [1, 0]
+                assert all(reviewed_events[key] is False for key in ("source_authenticated", "root_cause_verified",
+                           "recovery_verified", "execution_authorized", "independently_verified", "event_freshness_verified"))
+                assert b"synthetic test fixture" not in event_report
+                (event_proof / "supplement.json").write_bytes(event_report)
+                claimed = event_dir / "pod-0.report.json"
+                original = claimed.read_bytes()
+                forged = json.loads(original)
+                forged["events"][0]["reason"] = "BackOff"
+                claimed.write_text(json.dumps(forged))
+                try:
+                    rejected_event = subprocess.run(event_args, capture_output=True, timeout=90)
+                    assert rejected_event.returncode == 3 and not rejected_event.stdout
+                finally:
+                    claimed.write_bytes(original)
+                assert subprocess.check_output(event_args, timeout=90) == event_report
+                assert integrated["files"] == {p.name: file_hash(p) for p in integrated_result.iterdir()
+                                               if p.name != "receipt.json"}
+                assert json.loads((integrated_result / "receipt.json").read_bytes()) == integrated
+                event_destination = os.environ.get("SRE_ALERT_EVENT_SUPPLEMENT_PROOF")
+                if event_destination:
+                    shutil.copytree(event_proof, event_destination)
                 # Separately sample the actual native API again; not a
                 # self-reported worker source or an independent fault oracle.
                 integrated_ownership = json.loads((integrated_result / "ownership.json").read_bytes())

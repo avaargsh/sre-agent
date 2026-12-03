@@ -450,3 +450,19 @@ readonly preview archive inventory. Focused tests substitute the parent
 replay and the native Event verifier, while exercising actual Event
 association and snapshot checks. Full native v4 + Event replay and real
 Kind acceptance remain outstanding.
+
+## Native Event supplement acceptance
+
+The native control-plane readiness test now composes the actual v4
+result with two synthetic EventLists (one Warning, one empty list),
+pinned to the native-reviewed Pod identities. It produces projections
+using the built Go replay-events command and invokes the existing
+native parent and Event verifiers. A forged Reason with unchanged
+pinned raw bytes must be rejected. Restoring the report must reproduce
+the supplement without changing worker files. CI exports a separate
+synthetic proof and replays it against the exported v4 result before
+upload. The lab pin is generated from synthetic input, not an
+independent live source attestation. No live capture-events,
+kubelet-generated events, freshness, or causal recovery oracle is
+claimed. Focused supplement tests also support native Event verification
+via SRE_ALERT_WEBHOOK_CLI; their parent replay remains a double.

@@ -1,6 +1,7 @@
-"""Review a frozen v4 parent and pinned events; parent/native replay boundaries are doubles."""
+"""Review a frozen v4 parent and pinned events; parent replay boundary is a double."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -18,9 +19,12 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+@pytest.mark.parametrize('backend', ['double', 'native'])
 @pytest.mark.parametrize('fault', [None, 'parent-v3', 'parent-replay', 'changed-report', 'wrong-pin',
                                   'wrong-pod', 'native-event', 'parent-drift', 'event-drift', 'extra'])
-def test_supplement(tmp_path, monkeypatch, fault):
+def test_supplement(tmp_path, monkeypatch, fault, backend):
+    if backend == 'native' and not os.environ.get('SRE_ALERT_WEBHOOK_CLI'):
+        pytest.skip('requires built native Event verifier')
     monkeypatch.syspath_prepend(str(DEMO))
     import render_alert_event_report as module
     flags = dict(source_authenticated=False, root_cause_verified=False, recovery_verified=False,
@@ -48,10 +52,15 @@ def test_supplement(tmp_path, monkeypatch, fault):
         render=parent_replay, encode=raw))
     events = tmp_path / 'events'
     events.mkdir(mode=0o700)
-    source = raw({'kind': 'EventList', 'items': [{'message': 'private message'}]})
+    source = raw({'apiVersion': 'v1', 'kind': 'EventList', 'metadata': {'resourceVersion': '7'},
+                  'items': [{'metadata': {'uid': 'e1', 'namespace': 'demo'},
+                             'involvedObject': {'apiVersion': 'v1', 'kind': 'Pod', 'namespace': 'demo',
+                                                'name': 'one', 'uid': 'p1'},
+                             'type': 'Warning', 'reason': 'Unhealthy', 'message': 'private message'}]})
     event = {'schema_version': 'sre.pod-events/v1', 'target': {'Namespace': 'demo', 'Name': 'one', 'UID': 'p1'},
              'resource_version': '7', 'raw_sha256': sha(source), 'events': [{'uid': 'e1', 'type': 'Warning', 'reason': 'Unhealthy'}],
              'source_authenticated': False}
+    if fault == 'native-event': event['events'][0]['reason'] = 'BackOff'
     (events / 'pod-0.raw.json').write_bytes(source)
     (events / 'pod-0.report.json').write_bytes(raw(event))
     pins = {'schema_version': 'sre.alert-event-pins/v1', 'namespace': 'demo', 'incident_id': 'alert-test',
@@ -67,6 +76,8 @@ if FAULT == 'native-event': sys.exit(3)
 print('STRUCTURALLY_LINKED')
 ''')
     native.chmod(0o700)
+    if backend == 'native':
+        native = Path(os.environ['SRE_ALERT_WEBHOOK_CLI']).resolve()
     if fault == 'extra': (root / 'extra').write_bytes(b'unknown')
     review = module.review_events
     def drift(*args):
