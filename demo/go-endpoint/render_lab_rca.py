@@ -107,6 +107,9 @@ def render(root, out, cli, native):
                         and replay["observation_recomputed"] is True
                         and body["schema_version"] == "rca-report/v1"
                         and observed["capture_sha256"] == pin
+                        and observed["reported_classification"] == claim["classification"]
+                        and type(observed["reported_ready_endpoints"]) is int
+                        and observed["reported_ready_endpoints"] == claim["ready_endpoints"]
                         and observed["source_authenticated"] is False
                         and observed["root_cause_verified"] is False
                         and observed["execution_authorized"] is False
@@ -115,6 +118,11 @@ def render(root, out, cli, native):
                         and replay["root_cause_verified"] is False and replay["source_authenticated"] is False
                         and replay["execution_authorized"] is False, "RCA not bound to frozen replay")
                 markdown = run_cli(cli, native, work, pin, uids[0], "markdown")
+                lines = markdown.splitlines()
+                for prefix, value in ((b"- Observation: ", classification),
+                                      (b"- Ready endpoints: ", str(claim["ready_endpoints"]))):
+                    require([line for line in lines if line.startswith(prefix)] == [prefix + value.encode("ascii")],
+                            "printable RCA observation mismatch")
                 require(b"Root cause:** UNKNOWN" in markdown and pin.encode() in markdown
                         and sha(original).encode() in markdown, "printable RCA not bound to replay")
                 reports[f"{case}.json"], reports[f"{case}.md"] = report, markdown
