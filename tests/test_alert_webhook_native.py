@@ -692,6 +692,26 @@ scrape_configs:
                 svc_report = json.loads(service_topology)
                 assert svc_report["status"] == "LINKED" and svc_report["ready_endpoints"] == 0 and len(svc_report["links"]) == 2
                 service_files = {"service-topology.json": service_topology, **kube_lab.service_snapshots(svc_report)}
+                svc_file = tmp_path / "service-topology.json"
+                svc_file.write_bytes(service_topology)
+                supplement = subprocess.run(
+                    [sys.executable, str(SCRIPT.with_name("render_alert_topology_report.py")),
+                     "--worker-result", str(result), "--ownership", str(own_file),
+                     "--service-topology", str(svc_file), "--native-cli", str(Path(NATIVE).resolve()),
+                     "--expected-query", query, "--service", "checkout-api", "--service-uid", kube_lab.service_uid,
+                     "--expected-target-port", "8080", "--expected-selector", "app=checkout-api", *TARGET],
+                    check=True, capture_output=True, timeout=35).stdout
+                summary = json.loads(supplement)
+                assert summary["status"] == "STRUCTURALLY_LINKED" and summary["delivery_sha256"] == receipt["delivery_sha256"]
+                assert summary["candidate"] == hypotheses[0] and summary["ready_endpoints"] == 0
+                assert len(summary["pods"]) == 2 and all(row["endpoint_ready"] is False for row in summary["pods"])
+                assert all(summary[key] is False for key in ("source_authenticated", "root_cause_verified",
+                           "recovery_verified", "execution_authorized", "independently_verified"))
+                assert json.loads((result / "receipt.json").read_bytes()) == receipt
+                destination = os.environ.get("SRE_ALERT_TOPOLOGY_REPORT")
+                if destination:
+                    with Path(destination).open("xb") as stream:
+                        stream.write(supplement)
 
 
         else:

@@ -46,7 +46,7 @@ jobs:
           "$RUNNER_TEMP/sre-alert-venv/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/sre-alert-wheel/*.whl
           SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
           SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
-            python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_status.py tests/test_alert_rca_binding.py tests/test_alert_resolution.py tests/test_alert_resolution_journal.py tests/test_alert_resolution_webhook.py tests/test_alert_resolution_lookup.py tests/test_alert_episode_index.py tests/test_alert_episode_proof.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
+            python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_status.py tests/test_alert_rca_binding.py tests/test_alert_resolution.py tests/test_alert_resolution_journal.py tests/test_alert_resolution_webhook.py tests/test_alert_resolution_lookup.py tests/test_alert_episode_index.py tests/test_alert_episode_proof.py tests/test_alert_topology_report.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
               -k 'not real_alertmanager' | tee "$RUNNER_TEMP/sre-exact-go/alert-webhook.log"
       - name: Fetch checksum-pinned real Prometheus and Alertmanager release binaries
         shell: bash
@@ -125,6 +125,7 @@ jobs:
           export SRE_ALERT_EPISODE_PROOF_ROOT="$RUNNER_TEMP/sre-episode-proof"
           export SRE_ALERT_OWNERSHIP_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/ownership"
           export SRE_ALERT_SERVICE_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/service"
+          export SRE_ALERT_TOPOLOGY_REPORT="$SRE_ALERT_KUBE_PROOF_ROOT/topology-report.json"
           python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and not fixture' \
             | tee "$RUNNER_TEMP/sre-exact-go/kube-producer.log"
           for scenario in scale-zero readiness; do
@@ -140,6 +141,7 @@ jobs:
             --parent "$SRE_ALERT_KUBE_PROOF_ROOT/readiness" --ownership "$SRE_ALERT_OWNERSHIP_PROOF" \
             --proof "$SRE_ALERT_SERVICE_PROOF" --native-cli "$SRE_ALERT_WEBHOOK_CLI" --expected-sha "${{ github.sha }}" \
             | tee "$RUNNER_TEMP/sre-exact-go/kube-service-review.log"
+          test -s "$SRE_ALERT_TOPOLOGY_REPORT"
       - name: Upload native control-plane proof (not running workload evidence)
         uses: actions/upload-artifact@v4
         with:

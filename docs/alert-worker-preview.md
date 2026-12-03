@@ -240,3 +240,34 @@ report: `verify_alert_service_proof.py --parent <readiness-proof> --ownership
 <ownership-proof> --proof <service-proof> --native-cli <exact-cli>
 --expected-sha <sha>`. All source/causal/recovery/action authority claims
 remain false; no Worker v3 or RCA contract is changed.
+
+## Offline multi-round RCA supplement
+
+After collecting the separate native ownership and Service topology
+follow-ups, render a compact supplemental JSON report from the unchanged
+worker v3 delivery result:
+
+```bash
+python demo/go-observe/render_alert_topology_report.py \
+  --worker-result /secure/results/delivery-DELIVERY_SHA \
+  --ownership /secure/ownership.json --service-topology /secure/service-topology.json \
+  --native-cli /secure/sre-agent \
+  --cluster golden-aiops --namespace golden-demo --deployment checkout-api \
+  --expected-query 'max(checkout_request_latency_seconds)' \
+  --service checkout-api --service-uid OPERATOR_PINNED_SERVICE_UID \
+  --expected-target-port 8080 --expected-selector app=checkout-api
+```
+
+The command checks the exact worker inventory and receipt, recomputes
+the original RCA projection and readiness binding, freezes inputs, and
+replays the native evidence and Service topology verifiers. It emits
+a digest-bound, per-Pod ownership/EndpointSlice/Ready summary, preserving
+the original unverified RCA candidate. It makes no source collection,
+changes no input, and grants no source, cause, recovery or execution
+authority. It is a supplement, not a replacement worker receipt, a
+current task-status or retry decision, or proof of actual traffic path.
+Exit 3 emits UNKNOWN without success JSON. Retain all original artifacts;
+the report is not signed provenance. The readiness producer test now
+requires the supplement and optionally exports it outside the immutable
+worker and lab manifest inventories. Local tests substitute the native
+verifier; the native producer gate remains required.
