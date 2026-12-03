@@ -34,5 +34,7 @@ Do not blindly remove a claim or retry a failed investigation. This is a
 single-local-filesystem, one-shot consumer, not a distributed scheduler,
 persistent lifecycle service, crash reconciliation system or production
 exactly-once guarantee. Keep parent directories trusted and private.
-Tested with synthetic subprocess doubles; real native CLI, installed
-wheel, Alertmanager and Kind acceptance remain required.
+The unit tests use synthetic subprocess doubles. The opt-in native webhook
+acceptance gate also exercises this worker using the built Go CLI and an
+installed noneditable wheel against synthetic loopback HTTP source fixtures.
+Actual Alertmanager-to-Kind fault and recovery acceptance remains required.

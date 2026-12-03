@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only alert admission preview; no investigation or cluster access."""
+"""Loopback-only alert admission preview; optional pinned mutual TLS."""
 import argparse
 import hashlib
 import hmac
@@ -9,11 +9,12 @@ import os
 from pathlib import Path
 import re
 import stat
+import ssl
 import subprocess
 from tempfile import TemporaryDirectory
 
 MAX_ALERT = 1 << 20
-MAX_PLAN = 1 << 20
+MAX_PLAN = 16 << 10  # matches the native VerifyPlan limit
 
 
 def private_dir(path):
@@ -47,7 +48,7 @@ def admit(spool, native, raw, target):
     with TemporaryDirectory(prefix='.incoming-', dir=spool) as directory:
         stage = Path(directory)
         alert, plan = stage / 'alert.json', stage / 'plan.json'
-        with alert.open('xb') as stream:
+        with os.fdopen(os.open(alert, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
@@ -72,6 +73,9 @@ def admit(spool, native, raw, target):
                     or read_private(dest / 'alert.json', MAX_ALERT) != raw
                     or read_private(dest / 'plan.json', MAX_PLAN) != planned):
                 raise ValueError('existing delivery differs')
+            # A prior publication may have returned 503 after rename but
+            # before the parent sync. Never acknowledge it until synced.
+            sync_dir(spool)
             status, code = 'REUSED', 200
         else:
             for path in (alert, plan):
@@ -87,7 +91,45 @@ def admit(spool, native, raw, target):
                       'execution_authorized': False}
 
 
-def make_server(port, spool, native, token, cluster, namespace, deployment):
+def tls_policy(cert_file, key_file, ca_file, client_sha256):
+    """Trust one operator-pinned leaf, only after normal client chain validation."""
+    if not re.fullmatch(r'[0-9a-f]{64}', client_sha256):
+        raise ValueError('client certificate pin must be lowercase SHA-256 hex')
+    mode = key_file.lstat().st_mode
+    if not stat.S_ISREG(mode) or mode & 0o077:
+        raise ValueError('server private key must be a private regular file')
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    # Unattended startup must never prompt for a private-key passphrase.
+    context.load_cert_chain(cert_file, key_file, password=lambda: b"")
+    context.load_verify_locations(cafile=ca_file)
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context, bytes.fromhex(client_sha256)
+
+
+class PinnedTLSHTTPServer(HTTPServer):
+    def __init__(self, address, handler, policy):
+        self.context, self.client_pin = policy
+        super().__init__(address, handler)
+
+    def get_request(self):
+        # Apply a timeout *before* the handshake. Failed authentication must
+        # close the socket before any HTTP header, body or planner is read.
+        connection, address = super().get_request()
+        tls = None
+        try:
+            connection.settimeout(5)
+            tls = self.context.wrap_socket(connection, server_side=True)
+            peer = tls.getpeercert(binary_form=True)
+            if not peer or not hmac.compare_digest(hashlib.sha256(peer).digest(), self.client_pin):
+                raise ssl.SSLError('client certificate pin mismatch')
+            return tls, address
+        except BaseException:
+            (tls or connection).close()
+            raise
+
+
+def make_server(port, spool, native, token, cluster, namespace, deployment, *, policy=None):
     spool, native = Path(spool).absolute(), Path(native).absolute()
     if (not private_dir(spool) or not native.is_file() or not os.access(native, os.X_OK)
             or not re.fullmatch(r'[!-~]{1,4096}', token) or not all((cluster, namespace, deployment))):
@@ -138,8 +180,14 @@ def make_server(port, spool, native, token, cluster, namespace, deployment):
                 code, body = admit(spool, native, raw, (cluster, namespace, deployment))
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 return reject(503)
+            # This is a statement about this live transport only. Frozen
+            # alert/plan files are not signed and retain source_authenticated=false.
+            if code in (200, 202):
+                body['transport_peer_authenticated'] = policy is not None
             self.reply(code, body)
 
+    if policy is not None:
+        return PinnedTLSHTTPServer(('127.0.0.1', port), Handler, policy)
     return HTTPServer(('127.0.0.1', port), Handler)
 
 
@@ -150,12 +198,24 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     for name in ('cluster', 'namespace', 'deployment'):
         parser.add_argument('--' + name, required=True)
+    for name in ('tls-cert-file', 'tls-key-file', 'tls-client-ca-file'):
+        parser.add_argument('--' + name, type=Path)
+    parser.add_argument('--tls-client-sha256', help='pinned SHA-256 of client leaf DER')
     args = parser.parse_args()
+    tls_args = (args.tls_cert_file, args.tls_key_file, args.tls_client_ca_file, args.tls_client_sha256)
+    if any(value is not None for value in tls_args) and not all(tls_args):
+        parser.error('all four mutual TLS options are required together')
+    try:
+        policy = tls_policy(*tls_args) if all(tls_args) else None
+    except (OSError, ValueError):
+        parser.error('invalid mutual TLS configuration')
     if args.token_file.lstat().st_mode & 0o077:
         parser.error('token file must be private')
     token = read_private(args.token_file, 4097).decode('ascii').rstrip('\n')
     with make_server(args.port, args.spool, args.native_cli, token, args.cluster,
-                     args.namespace, args.deployment) as server:
+                     args.namespace, args.deployment, policy=policy) as server:
+        print(json.dumps({'status': 'LISTENING', 'host': '127.0.0.1',
+                          'port': server.server_port, 'mutual_tls': policy is not None}), flush=True)
         server.serve_forever()
 
 

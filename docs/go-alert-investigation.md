@@ -1,6 +1,6 @@
 # G2o — Alertmanager plan → read-only Evidence Bundle (experimental)
 
-**Dependency:** stacked Draft PR #16 on [PR #15](https://github.com/avaargsh/sre-agent/pull/15). This is an **offline CLI demo**. It does not run an Alertmanager listener, authenticate alert provenance, authorize work, guarantee exactly-once, diagnose a root cause, or perform a remediation.
+**Dependency:** stacked Draft PR #16 on [PR #15](https://github.com/avaargsh/sre-agent/pull/15). This is an **offline CLI demo**. A separate [loopback alert admission preview](alert-webhook-preview.md) can freeze the first two input files over pinned mutual TLS; the CLI itself does not run an Alertmanager listener, authenticate alert provenance, authorize work, guarantee exactly-once, diagnose a root cause, or perform a remediation.
 
 ## Two-stage reproduction
 
@@ -64,7 +64,7 @@ The disposable-kind test in `.github/workflows/go-readonly-kind.yml` uses a **sy
 
 ## Remaining production gates
 
-- **Authenticity**: authenticated Alertmanager ingress, hardened source identity/cluster mapping and externally pinned policy; a user-supplied scope string and raw SHA cannot attest source.
+- **Authenticity**: the separate loopback receiver checks a pinned transport peer in TLS mode, but durable source provenance, managed ingress and externally pinned policy are still required; a user-supplied scope string and raw SHA cannot attest source.
 - **Deduplication**: the optional local mode below coalesces exact deliveries on a single operator-owned filesystem. The incident ID remains a correlation key; distributed idempotency, automatic crash reconciliation and an ingress lifecycle journal remain external responsibilities.
 - **Atomicity**: the three Kubernetes/Prometheus reads are not a single atomic snapshot. Reject incomplete source evidence; don't confuse a successful HTTP GET with root-cause proof or SLI recovery.
 - **Boundaries**: keep G1/G2 native-source strict JSON hardening in [PR #14](https://github.com/avaargsh/sre-agent/pull/14) distinct from this stacked PR; both require review. ACP/EngageGuard/Temporal own any future approval, scoped Permit, durable execution and action reconciliation; the SRE Agent does not grant itself writes.

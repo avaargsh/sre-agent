@@ -12,6 +12,8 @@ Evidence-first Agentic incident investigation and safe remediation, with a runna
 
 The current Go entrypoints accept original Alertmanager bytes, an operator-pinned cluster/namespace/deployment, and explicit read-only Kubernetes/Prometheus credentials. `plan-alert` produces an untrusted scoped candidate; `investigate-alert` collects a bounded v1 Evidence Bundle; `verify-alert-evidence` independently replays its structural linkage and returns `UNKNOWN` on mismatches. No part of this path approves an execution Permit or makes a production write.
 
+For a local webhook, the [alert admission preview](docs/alert-webhook-preview.md) can freeze exact notification and native plan bytes with optional pinned mutual TLS. It does not automatically start the investigation or grant authority.
+
 ## Downloadable read-only preview (Linux/amd64 candidate)
 
 The Go contract job builds a commit-bound native binary and wheel, installs

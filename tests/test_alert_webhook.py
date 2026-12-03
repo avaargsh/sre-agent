@@ -66,6 +66,7 @@ def test_preserves_exact_bytes_and_coalesces(receiver):
     assert claim['delivery_sha256'] == replay['delivery_sha256']
     assert claim['raw_alert_sha256'] == hashlib.sha256(raw).hexdigest()
     assert claim['investigation_started'] is claim['source_authenticated'] is False
+    assert claim['transport_peer_authenticated'] is replay['transport_peer_authenticated'] is False
     dirs = list(spool.iterdir())
     assert len(dirs) == 1 and (dirs[0] / 'alert.json').read_bytes() == raw
     assert (dirs[0] / 'plan.json').is_file()

@@ -36,6 +36,26 @@ jobs:
           SRE_ALERT_DELIVERY_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
             go test ./cmd/sre-agent -run '^TestAlertDeliveryDedup' -count=1 -v \
             | tee "$RUNNER_TEMP/sre-exact-go/alert-delivery.log"
+      - name: Test mTLS alert admission with the exact native CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install 'pytest>=8.0' 'hatchling>=1.25'
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$RUNNER_TEMP/sre-alert-wheel" .
+          python -m venv "$RUNNER_TEMP/sre-alert-venv"
+          "$RUNNER_TEMP/sre-alert-venv/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/sre-alert-wheel/*.whl
+          SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
+          SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+            python -m pytest -v tests/test_alert_worker.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
+              -k 'not real_alertmanager' | tee "$RUNNER_TEMP/sre-exact-go/alert-webhook.log"
+      - name: Exercise a real Alertmanager webhook over pinned mTLS (synthetic alert)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+          SRE_ALERTMANAGER_IMAGE=prom/alertmanager:v0.28.1 \
+            python -m pytest -v tests/test_alert_webhook_native.py -k real_alertmanager \
+              | tee "$RUNNER_TEMP/sre-exact-go/alertmanager-producer.log"
       - name: Build and install smoke-test Linux amd64 readonly preview
         shell: bash
         run: |
