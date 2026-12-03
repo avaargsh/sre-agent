@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from alert_webhook import read_private, private_dir
-from verify_alert_rca import require, reject_constant, unique, verify, WORKER_SCHEMAS, FOLLOWUP_WORKER, FOLLOWUP_FILE, check_followup, utc_nanoseconds
+from verify_alert_rca import require, reject_constant, unique, verify, WORKER_SCHEMAS, TOPOLOGY_WORKER, FOLLOWUP_WORKER, FOLLOWUP_FILE, check_followup, utc_nanoseconds
 
 MAX_BYTES = 16 << 20
 QUERY = 'max(up{job="checkout-lab"})'
@@ -162,7 +162,7 @@ def verify_proof(proof, native, expected_sha):
             and alert["alerts"][0]["annotations"] == am[0]["annotations"] == firing[0]["annotations"])
     key = sha((sha(raw["alert.json"]) + ":" + sha(raw["plan.json"])).encode("ascii"))
     worker = data["worker-receipt.json"]
-    require(worker["schema_version"] in WORKER_SCHEMAS and (worker["schema_version"] == FOLLOWUP_WORKER) == followup and worker["status"] == "REVIEWED"
+    require(worker["schema_version"] in WORKER_SCHEMAS and worker["schema_version"] != TOPOLOGY_WORKER and (worker["schema_version"] == FOLLOWUP_WORKER) == followup and worker["status"] == "REVIEWED"
             and worker["delivery_sha256"] == manifest["delivery_sha256"] == key
             and worker["files"] == {name: sha(raw[name]) for name in worker_files}
             and all(worker[name] is False for name in ("source_authenticated", "root_cause_verified", "recovery_verified", "execution_authorized")))

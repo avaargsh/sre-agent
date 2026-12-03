@@ -126,6 +126,7 @@ jobs:
           export SRE_ALERT_OWNERSHIP_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/ownership"
           export SRE_ALERT_SERVICE_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/service"
           export SRE_ALERT_TOPOLOGY_REPORT="$SRE_ALERT_KUBE_PROOF_ROOT/topology-report.json"
+          export SRE_ALERT_WORKER_TOPOLOGY_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/worker-v4"
           python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and not fixture' \
             | tee "$RUNNER_TEMP/sre-exact-go/kube-producer.log"
           for scenario in scale-zero readiness; do
@@ -142,6 +143,16 @@ jobs:
             --proof "$SRE_ALERT_SERVICE_PROOF" --native-cli "$SRE_ALERT_WEBHOOK_CLI" --expected-sha "${{ github.sha }}" \
             | tee "$RUNNER_TEMP/sre-exact-go/kube-service-review.log"
           test -s "$SRE_ALERT_TOPOLOGY_REPORT"
+          results=("$SRE_ALERT_WORKER_TOPOLOGY_PROOF"/delivery-*)
+          test "${#results[@]}" -eq 1
+          service_uid="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["service_uid"])' "$SRE_ALERT_SERVICE_PROOF/manifest.json")"
+          python demo/go-observe/render_alert_topology_report.py \
+            --worker-result "${results[0]}" --native-cli "$SRE_ALERT_WEBHOOK_CLI" \
+            --cluster lab-a --namespace golden-demo --deployment checkout-api \
+            --expected-query 'max(up{job="checkout-lab"})' --service checkout-api \
+            --service-uid "$service_uid" --expected-target-port 8080 --expected-selector app=checkout-api \
+            > "$RUNNER_TEMP/sre-exact-go/worker-topology-review.json"
+          cmp "$RUNNER_TEMP/sre-exact-go/worker-topology-review.json" "${results[0]}/topology-report.json"
       - name: Upload native control-plane proof (not running workload evidence)
         uses: actions/upload-artifact@v4
         with:

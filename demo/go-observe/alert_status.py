@@ -7,7 +7,8 @@ from pathlib import Path
 import sys
 
 from alert_webhook import private_dir, read_private, MAX_ALERT, MAX_PLAN
-from verify_alert_rca import unique, reject_constant, verify, WORKER_SCHEMAS, FOLLOWUP_WORKER, FOLLOWUP_FILE, check_followup
+from verify_alert_rca import unique, reject_constant, verify, WORKER_SCHEMAS, FOLLOWUP_WORKER, FOLLOWUP_FILE, check_followup, TOPOLOGY_WORKER
+import render_alert_topology_report as topology
 
 FLAGS = ('source_authenticated', 'root_cause_verified', 'recovery_verified', 'execution_authorized')
 LIMITS = {'alert.json': MAX_ALERT, 'plan.json': MAX_PLAN, 'evidence.json': 16 << 20,
@@ -58,7 +59,10 @@ def inspect(delivery, results):
         require(private_dir(dest))
         receipt_raw = read_private(dest / 'receipt.json', 4096)
         receipt = decode(receipt_raw)
-        limits = {**LIMITS, FOLLOWUP_FILE: 1 << 20} if receipt['schema_version'] == FOLLOWUP_WORKER else LIMITS
+        if receipt['schema_version'] == TOPOLOGY_WORKER:
+            limits = topology.WORKER_LIMITS
+        else:
+            limits = {**LIMITS, FOLLOWUP_FILE: 1 << 20} if receipt['schema_version'] == FOLLOWUP_WORKER else LIMITS
         require(set(p.name for p in dest.iterdir()) == {*limits, 'receipt.json'})
         files = {name: read_private(dest / name, limit) for name, limit in limits.items()}
         require(set(receipt) == {'schema_version', 'status', 'delivery_sha256', 'files', *FLAGS}
@@ -70,8 +74,12 @@ def inspect(delivery, results):
         require(review['raw_alert_sha256'] == sha(raw) and review['plan_file_sha256'] == sha(plan))
         bundle = decode(files['evidence.json'])
         verify(bundle, review, decode(files['rca.json']), worker_schema=receipt['schema_version'])
-        if receipt['schema_version'] == FOLLOWUP_WORKER:
+        if receipt['schema_version'] in (FOLLOWUP_WORKER, TOPOLOGY_WORKER):
             check_followup(bundle, decode(files[FOLLOWUP_FILE]))
+        if receipt['schema_version'] == TOPOLOGY_WORKER:
+            projection = topology.project({name: data for name, data in files.items() if name != topology.REPORT_FILE},
+                                          worker_bound=True)
+            require(topology.encode(projection) == files[topology.REPORT_FILE])
         require(all(read_private(dest / name, limit) == files[name] for name, limit in limits.items())
                 and read_private(dest / 'receipt.json', 4096) == receipt_raw)
         state = 'REVIEWED'
@@ -92,7 +100,7 @@ def main():
     args = parser.parse_args()
     try:
         state, key = inspect(args.delivery, args.results)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
         state, key = 'UNKNOWN', None
     print(json.dumps({'schema_version': 'sre.alert-local-status/v1', 'status': state,
                       'delivery_sha256': key, 'retry_authorized': False,

@@ -22,7 +22,7 @@ def assert_status(delivery, results, expected, key):
                'root_cause_verified', 'recovery_verified', 'execution_authorized'))
 
 
-@pytest.mark.parametrize('fault', [None, 'changed', 'investigate', 'review', 'report', 'candidate', 'followup'])
+@pytest.mark.parametrize('fault', [None, 'ineligible-topology', 'changed', 'investigate', 'review', 'report', 'candidate', 'followup'])
 def test_consume(tmp_path, fault):
     spool, results = tmp_path / 'spool', tmp_path / 'results'
     spool.mkdir(mode=0o700)
@@ -70,10 +70,13 @@ else: sys.exit(2)
             '--native-cli', str(binary), '--rca-cli', str(binary), '--cluster', 'lab',
             '--namespace', 'demo', '--deployment', 'checkout', '--kube-api', 'http://127.0.0.1:1',
             '--prometheus', 'http://127.0.0.1:2', '--query', 'up', '--readiness-followup']
+    if fault == 'ineligible-topology':
+        args += ['--topology-followup', '--service', 'svc', '--service-uid', 'uid',
+                 '--expected-selector', 'app=checkout', '--expected-target-port', '8080']
     assert_status(delivery, results, 'UNKNOWN' if fault == 'changed' else 'PENDING', key)
     run = subprocess.run(args, capture_output=True, timeout=15)
     published = results / ('delivery-' + key)
-    if fault is None:
+    if fault in (None, 'ineligible-topology'):
         assert run.returncode == 0, run.stderr
         receipt = json.loads(run.stdout)
         assert receipt['status'] == 'REVIEWED' and receipt['execution_authorized'] is False

@@ -310,3 +310,65 @@ bytes, resource versions or window change, return UNKNOWN. No added
 collector permissions, source attestation or automatic action. Local
 regressions use synthetic timeline responses and native parent verifier
 doubles; actual fifth-round collector/Kind acceptance is not established.
+## Integrated four-round read-only investigation (worker v4)
+
+Instead of manually issuing the last three follow-up commands, append the
+following to the original worker command (the independent Service selection
+must come from the operator, not an alert annotation or an LLM):
+
+```bash
+--topology-followup --service checkout-api --service-uid "$SERVICE_UID" \
+  --expected-target-port 8080 --expected-selector app=checkout-api
+```
+
+This explicitly opts into readiness, ownership and Service topology in order
+**only** for the zero-ready-running candidate. Without the flag, v2/v3
+behavior and inventories stay unchanged; non-eligible deliveries still
+publish v2, even when the complete topology profile is supplied. Missing
+profile fields or a profile without opt-in are rejected before claiming a
+delivery. Both optional namespaced read-only roles are required for the
+eligible path. It adds no credentials, writes, new source types, inference,
+retries, or model-controlled Service selection.
+
+Every follow-up uses the original reviewed namespace, Deployment, query and
+Kubernetes CA/token; native deadlines and the original two-minute freshness
+window still apply. Ownership must verify before Service collection; final
+offline replays validate the complete native chain against the operator's
+profile, and the report join must match exact frozen bytes. Source errors,
+changed identities, invalid joins or failed replay leave only the existing
+durable HOLD claim, never a partial published result.
+
+A successful eligible invocation atomically publishes receipt
+`sre.alert-worker/v4` with nine hashed files:
+`alert.json`, `plan.json`, `evidence.json`, `review.json`, `rca.json`,
+`readiness-followup.json`, `ownership.json`, `service-topology.json` and
+`topology-report.json`. The original RCA and evidence are unchanged.
+`sre.alert-topology-report/v3` binds the other eight files, preserves the
+unverified candidate and joins observed Pod Ready, controller and EndpointSlice
+relationships. It includes the three observation times and selected port and
+selector; the receipt binds the report (no circular receipt digest). It does
+not prove a probe failure, traffic path, cause, recovery or source authenticity.
+The local status command recomputes the exact report projection and inventory,
+but remains a local consistency check, not a native replay or authorization.
+
+Verify the frozen integrated result using only the independent operator
+selection (do not pass the old external ownership/service file options):
+
+```bash
+python demo/go-observe/render_alert_topology_report.py \
+  --worker-result "$RESULT" --native-cli /secure/sre-agent \
+  --cluster lab-a --namespace golden-demo --deployment checkout-api \
+  --expected-query "$QUERY" --service checkout-api --service-uid "$SERVICE_UID" \
+  --expected-target-port 8080 --expected-selector app=checkout-api
+```
+
+The v4 verifier requires a private result directory and a byte-for-byte match
+with its stored topology report. It runs offline native verification only.
+The optional fifth-round timeline remains a separate v3-worker supplement;
+replaying v4 with extra timeline options is rejected rather than changing its
+frozen report. Historical v1–v3 worker receipts, supplemental reports and producer proof
+inventories retain their original contracts. The native control-plane lab
+also tests the integrated v4 result, compares separate admin snapshots, and
+rejects an incorrect explicitly pinned Service UID with HOLD. Its isolated
+second investigation uses a separate test result store; this is not an
+automatic retry or permission to process the same production delivery twice.

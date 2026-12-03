@@ -19,8 +19,9 @@ def require(condition):
 LEGACY_WORKER = 'sre.alert-worker/v1'
 DIAGNOSTIC_WORKER = 'sre.alert-worker/v2'
 FOLLOWUP_WORKER = 'sre.alert-worker/v3'
+TOPOLOGY_WORKER = 'sre.alert-worker/v4'
 FOLLOWUP_FILE = 'readiness-followup.json'
-WORKER_SCHEMAS = (LEGACY_WORKER, DIAGNOSTIC_WORKER, FOLLOWUP_WORKER)
+WORKER_SCHEMAS = (LEGACY_WORKER, DIAGNOSTIC_WORKER, FOLLOWUP_WORKER, TOPOLOGY_WORKER)
 
 # Policy v2 is intentionally small: these are investigation candidates, not
 # fault classifications or proof of causation. Never interpret arbitrary
@@ -89,7 +90,7 @@ def expected_projection(bundle, worker_schema):
     if worker_schema == LEGACY_WORKER:
         return []
     candidates = diagnostic_hypotheses(bundle)
-    if worker_schema == FOLLOWUP_WORKER:
+    if worker_schema in (FOLLOWUP_WORKER, TOPOLOGY_WORKER):
         require([item['hypothesis_id'] for item in candidates] == ['alert-zero-ready-running'])
     return [{'hypothesis_id': item['hypothesis_id'], 'statement': item['statement'],
              'supplied_status': 'unverified', 'evidence_ids': item['evidence_ids'],

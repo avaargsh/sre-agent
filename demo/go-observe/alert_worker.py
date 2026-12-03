@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 from alert_webhook import private_dir, read_private, sync_dir, MAX_ALERT, MAX_PLAN
 import verify_alert_rca
+import render_alert_topology_report as topology
 
 MAX_OUTPUT = 16 << 20
 
@@ -45,6 +46,12 @@ def run(binary, args, stage, output=None):
 
 
 def consume(args):
+    service_selection = (args.service, args.service_uid, args.expected_selector, args.expected_target_port)
+    if args.topology_followup:
+        require(all(type(v) is str and bool(v.strip()) for v in service_selection[:3])
+                and type(args.expected_target_port) is int and 1 <= args.expected_target_port <= 65535)
+    else:
+        require(all(v is None for v in service_selection))
     delivery, results = args.delivery.absolute(), args.results.absolute()
     require(private_dir(delivery.parent) and private_dir(delivery) and private_dir(results))
     require(not results.resolve().is_relative_to(delivery.parent.resolve())
@@ -106,7 +113,7 @@ def consume(args):
         files = {p.name: sha(content) for p, content in ((alert, raw), (frozen, plan),
                  (bundle, evidence_raw), (review, review_raw), (report, report_raw))}
         worker_schema = verify_alert_rca.DIAGNOSTIC_WORKER
-        if args.readiness_followup and [h['hypothesis_id'] for h in projected['hypotheses']] == ['alert-zero-ready-running']:
+        if (args.readiness_followup or args.topology_followup) and [h['hypothesis_id'] for h in projected['hypotheses']] == ['alert-zero-ready-running']:
             # Only the explicit operator flag and deterministic candidate
             # permit this bounded second round. Fail closed on drift or denial;
             # the preexisting durable claim remains for operator inspection.
@@ -122,6 +129,36 @@ def consume(args):
             verify_alert_rca.check_followup(observation, verify_alert_rca.read(followup))
             files[followup.name] = sha(followup_raw)
             worker_schema = verify_alert_rca.FOLLOWUP_WORKER
+            if args.topology_followup:
+                ownership = stage / 'ownership.json'
+                service = stage / 'service-topology.json'
+                linked = [*parent, '--followup', followup]
+                run(args.native_cli, ['followup-alert-ownership', *linked, *kube_profile], stage, ownership)
+                ownership_raw = read_private(ownership, 1 << 20)
+                # Verify the exact ownership parent before starting round four.
+                run(args.native_cli, ['verify-alert-ownership-followup', *linked, '--ownership', ownership], stage)
+                require(read_private(ownership, 1 << 20) == ownership_raw)
+                selection = ['--service', args.service, '--service-uid', args.service_uid,
+                             '--expected-target-port', args.expected_target_port,
+                             '--expected-selector', args.expected_selector]
+                run(args.native_cli, ['followup-alert-service', *linked, '--ownership', ownership,
+                                      *selection, *kube_profile], stage, service)
+                service_raw = read_private(service, 1 << 20)
+                inputs = {'alert.json': raw, 'plan.json': plan, 'evidence.json': evidence_raw,
+                          'review.json': review_raw, 'rca.json': report_raw,
+                          followup.name: followup_raw, ownership.name: ownership_raw, service.name: service_raw}
+                # Reuse the offline report renderer's complete binding/replay.
+                # Do not embed a receipt digest in a report that the receipt hashes.
+                projected_report = topology.project(inputs, worker_bound=True)
+                topology.native_verify(argparse.Namespace(**vars(args), expected_query=args.query), inputs)
+                require(all(read_private(stage / name, topology.TOPOLOGY_LIMITS[name]) == data
+                            for name, data in inputs.items()))
+                report_bytes = topology.encode(projected_report)
+                require(len(report_bytes) <= topology.WORKER_LIMITS[topology.REPORT_FILE])
+                write(stage / topology.REPORT_FILE, report_bytes)
+                files.update({ownership.name: sha(ownership_raw), service.name: sha(service_raw),
+                              topology.REPORT_FILE: sha(report_bytes)})
+                worker_schema = verify_alert_rca.TOPOLOGY_WORKER
         receipt = {'schema_version': worker_schema, 'status': 'REVIEWED', 'delivery_sha256': key,
                    'files': files, 'source_authenticated': False, 'root_cause_verified': False,
                    'recovery_verified': False, 'execution_authorized': False}
@@ -149,10 +186,15 @@ def main():
     for name in ('ca-file', 'kube-token-file'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--readiness-followup', action='store_true', help='opt in to one bounded second read-only round for the zero-ready-running candidate')
+    parser.add_argument('--topology-followup', action='store_true',
+                        help='opt in to readiness, ownership and Service topology for the zero-ready-running candidate')
+    for name in ('service', 'service-uid', 'expected-selector'):
+        parser.add_argument('--' + name)
+    parser.add_argument('--expected-target-port', type=int)
     args = parser.parse_args()
     try:
         print(json.dumps(consume(args), sort_keys=True))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError, subprocess.TimeoutExpired):
         print('UNKNOWN: alert worker rejected or incomplete; inspect local claim', file=sys.stderr)
         return 3
     return 0

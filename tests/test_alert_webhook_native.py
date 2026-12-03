@@ -713,6 +713,75 @@ scrape_configs:
                     with Path(destination).open("xb") as stream:
                         stream.write(supplement)
 
+                # Exercise the integrated v4 path in a separate, isolated
+                # result store in this lab only. Preserve historical v3 proof.
+                integrated_root = tmp_path / "integrated-results"
+                integrated_root.mkdir(mode=0o700)
+                integrated_args = list(args)
+                integrated_args[integrated_args.index("--results") + 1] = str(integrated_root)
+                integrated_args.remove("--readiness-followup")
+                selection = ["--service", "checkout-api", "--service-uid", kube_lab.service_uid,
+                             "--expected-target-port", "8080", "--expected-selector", "app=checkout-api"]
+                integrated_args += ["--topology-followup", *selection]
+                integrated_run = subprocess.run(integrated_args, check=True, capture_output=True, timeout=60)
+                integrated = json.loads(integrated_run.stdout)
+                assert integrated["schema_version"] == "sre.alert-worker/v4"
+                assert integrated["delivery_sha256"] == receipt["delivery_sha256"]
+                integrated_result = integrated_root / delivery.name
+                assert set(p.name for p in integrated_root.iterdir()) == {delivery.name}
+                assert integrated["files"] == {p.name: file_hash(p) for p in integrated_result.iterdir()
+                                               if p.name != "receipt.json"}
+                assert set(integrated["files"]) == {*receipt["files"], "ownership.json", "service-topology.json",
+                                                   "topology-report.json"}
+                assert json.loads(subprocess.check_output(
+                    [sys.executable, str(SCRIPT.with_name("alert_status.py")), "--delivery", str(delivery),
+                     "--results", str(integrated_root)], timeout=15))["status"] == "REVIEWED"
+                reviewed_topology = subprocess.check_output(
+                    [sys.executable, str(SCRIPT.with_name("render_alert_topology_report.py")),
+                     "--worker-result", str(integrated_result), "--native-cli", str(Path(NATIVE).resolve()),
+                     "--expected-query", query, *selection, *TARGET], timeout=35)
+                assert reviewed_topology == (integrated_result / "topology-report.json").read_bytes()
+                joined = json.loads(reviewed_topology)
+                assert joined["schema_version"] == "sre.alert-topology-report/v3"
+                assert joined["pods"] == summary["pods"] and joined["ready_endpoints"] == 0
+                assert joined["candidate"]["supplied_status"] == "unverified"
+                assert all(joined[key] is False for key in ("source_authenticated", "root_cause_verified",
+                           "recovery_verified", "execution_authorized", "independently_verified"))
+                # Separately sample the actual native API again; not a
+                # self-reported worker source or an independent fault oracle.
+                integrated_ownership = json.loads((integrated_result / "ownership.json").read_bytes())
+                integrated_service = json.loads((integrated_result / "service-topology.json").read_bytes())
+                admin_ownership = kube_lab.ownership_snapshots(integrated_ownership)
+                admin_service = kube_lab.service_snapshots(integrated_service)
+                for i, chain in enumerate(integrated_ownership["chains"]):
+                    for key, name in (("deployment", "deployment.json"), ("replica_set", f"replicaset-{i}.json"),
+                                      ("pod", f"pod-{i}.json")):
+                        assert chain[key]["sha256"] == hashlib.sha256(admin_ownership[name]).hexdigest()
+                assert integrated_service["service_sha256"] == hashlib.sha256(admin_service["service.json"]).hexdigest()
+                assert integrated_service["endpoint_slices_sha256"] == hashlib.sha256(admin_service["endpoint-slices.json"]).hexdigest()
+                # A wrong explicitly pinned Service UID must leave only HOLD.
+                denied = tmp_path / "integrated-denied"
+                denied.mkdir(mode=0o700)
+                rejected_args = list(integrated_args)
+                rejected_args[rejected_args.index("--results") + 1] = str(denied)
+                rejected_args[rejected_args.index("--service-uid") + 1] = "00000000-0000-0000-0000-000000000000"
+                rejected = subprocess.run(rejected_args, capture_output=True, timeout=60)
+                assert rejected.returncode == 3 and not rejected.stdout
+                assert set(p.name for p in denied.iterdir()) == {".claim-" + integrated["delivery_sha256"]}
+                assert json.loads(subprocess.check_output(
+                    [sys.executable, str(SCRIPT.with_name("alert_status.py")), "--delivery", str(delivery),
+                     "--results", str(denied)], timeout=15))["status"] == "HOLD"
+                destination = os.environ.get("SRE_ALERT_WORKER_TOPOLOGY_PROOF")
+                if destination:
+                    exported = Path(destination)
+                    exported.mkdir(mode=0o700)
+                    shutil.copytree(integrated_result, exported / delivery.name)
+                    for name, snapshots in (("admin-ownership", admin_ownership), ("admin-service", admin_service)):
+                        folder = exported / name
+                        folder.mkdir(mode=0o700)
+                        for filename, data in snapshots.items():
+                            (folder / filename).write_bytes(data)
+
 
         else:
             assert hypotheses == []

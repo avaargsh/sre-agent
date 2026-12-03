@@ -23,10 +23,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-@pytest.mark.parametrize('fault', [None, 'worker-digest', 'worker-authority', 'rca-promotion',
-                                  'native-review', 'native-topology', 'ownership-digest',
-                                  'endpoint-uid', 'endpoint-ready', 'counter-type', 'timeline', 'timeline-bad', 'timeline-partial'])
-def test_report(tmp_path, fault):
+def make_case(tmp_path, fault):
     flags = dict(source_authenticated=False, root_cause_verified=False, recovery_verified=False,
                  execution_authorized=False)
     alert, plan = b'original alert\n', b'frozen plan\n'
@@ -105,6 +102,14 @@ def test_report(tmp_path, fault):
     if fault == 'counter-type': topology['ready_endpoints'] = False
     tp = tmp_path / 'service-topology.json'
     tp.write_bytes(raw(topology))
+    return root, delivery, files, op, tp, flags, change_options
+
+
+@pytest.mark.parametrize('fault', [None, 'worker-digest', 'worker-authority', 'rca-promotion',
+                                  'native-review', 'native-topology', 'ownership-digest',
+                                  'endpoint-uid', 'endpoint-ready', 'counter-type', 'timeline', 'timeline-bad', 'timeline-partial'])
+def test_report(tmp_path, fault):
+    root, delivery, files, op, tp, flags, change_options = make_case(tmp_path, fault)
     # The native command double deliberately echoes captured bytes, except
     # injected failures. Local binding/projection still runs real code.
     native = tmp_path / 'native'
@@ -140,10 +145,106 @@ else: sys.exit(2)
         assert result['files']['ownership.json'] == sha(op.read_bytes())
         if fault == 'timeline':
             assert result['schema_version'] == 'sre.alert-topology-report/v2'
-            assert result['files']['change-timeline.json'] == sha(change_file.read_bytes())
+            assert result['files']['change-timeline.json'] == sha((tmp_path / 'change.json').read_bytes())
             assert result['change_timeline']['relationship'] == 'TIME_OVERLAP_ONLY'
             assert result['change_timeline']['root_cause_verified'] is False
         else:
             assert result['schema_version'] == 'sre.alert-topology-report/v1' and 'change_timeline' not in result
     else:
         assert run.returncode == 3 and not run.stdout, (run.stdout, run.stderr)
+
+
+@pytest.mark.parametrize('fault', [None, 'partial-profile', 'profile-without-opt-in', 'ownership-denied',
+                                  'ownership-replay', 'service-denied', 'native-topology',
+                                  'ownership-digest', 'endpoint-uid', 'endpoint-ready', 'counter-type',
+                                  'changed-readiness', 'changed-review'])
+def test_worker_topology(tmp_path, fault):
+    root, delivery, files, op, tp, flags, change_options = make_case(tmp_path, fault)
+    spool, results = tmp_path / 'spool', tmp_path / 'results'
+    for folder in (spool, results):
+        folder.mkdir(mode=0o700)
+    incoming = spool / root.name
+    incoming.mkdir(mode=0o700)
+    for name in ('alert.json', 'plan.json'):
+        (incoming / name).write_bytes(files[name])
+    native = tmp_path / 'worker-native'
+    data = {**files, 'ownership.json': op.read_bytes(), 'service-topology.json': tp.read_bytes()}
+    native.write_text(f'#!{sys.executable}\nFAULT = {fault!r}\nDATA = {data!r}\n' + """import pathlib, sys
+cmd = sys.argv[1]
+args = dict(zip(sys.argv[2::2], sys.argv[3::2])) if cmd != 'render-rca' else {}
+if cmd == 'investigate-alert':
+    pathlib.Path(args['--out']).write_bytes(DATA['evidence.json'])
+elif cmd == 'verify-alert-evidence':
+    sys.stdout.buffer.write(DATA['review.json'])
+elif cmd == 'render-rca':
+    sys.stdout.buffer.write(DATA['rca.json'])
+elif cmd == 'followup-alert-readiness':
+    sys.stdout.buffer.write(DATA['readiness-followup.json'])
+elif cmd == 'verify-alert-readiness-followup':
+    sys.stdout.buffer.write(DATA['readiness-followup.json'])
+elif cmd == 'followup-alert-ownership':
+    if FAULT == 'ownership-denied': sys.exit(3)
+    sys.stdout.buffer.write(DATA['ownership.json'])
+elif cmd == 'verify-alert-ownership-followup':
+    if FAULT == 'ownership-replay': sys.exit(3)
+    sys.stdout.buffer.write(DATA['ownership.json'])
+elif cmd == 'followup-alert-service':
+    assert args['--service'] == 'svc' and args['--service-uid'] == 'svc-uid'
+    assert args['--expected-target-port'] == '8080' and args['--expected-selector'] == 'app=checkout'
+    if FAULT == 'service-denied': sys.exit(3)
+    if FAULT == 'changed-readiness': pathlib.Path(args['--followup']).write_bytes(b'changed')
+    if FAULT == 'changed-review': pathlib.Path('review.json').write_bytes(b'changed')
+    sys.stdout.buffer.write(DATA['service-topology.json'])
+elif cmd == 'verify-alert-service-topology':
+    if FAULT == 'native-topology': sys.exit(3)
+    sys.stdout.buffer.write(pathlib.Path(args['--service-topology']).read_bytes())
+else: sys.exit(2)
+""")
+    native.chmod(0o700)
+    scope = ['--cluster', 'lab', '--namespace', 'demo', '--deployment', 'checkout']
+    selection = ['--service', 'svc', '--service-uid', 'svc-uid', '--expected-target-port', '8080',
+                 '--expected-selector', 'app=checkout']
+    worker = [sys.executable, str(DEMO / 'alert_worker.py'), '--delivery', str(incoming), '--results', str(results),
+              '--native-cli', str(native), '--rca-cli', str(native), *scope, '--kube-api', 'http://localhost:1',
+              '--prometheus', 'http://localhost:2', '--query', 'up']
+    if fault != 'profile-without-opt-in':
+        worker += ['--topology-followup']
+    worker += selection[:-2] if fault == 'partial-profile' else selection
+    run = subprocess.run(worker, capture_output=True, timeout=15)
+    dest = results / root.name
+    claim = results / ('.claim-' + delivery)
+    status = [sys.executable, str(DEMO / 'alert_status.py'), '--delivery', str(incoming), '--results', str(results)]
+    if fault:
+        assert run.returncode == 3 and not run.stdout and not dest.exists()
+        expected = 'PENDING' if fault in ('partial-profile', 'profile-without-opt-in') else 'HOLD'
+        assert claim.exists() == (expected == 'HOLD')
+        assert json.loads(subprocess.check_output(status, timeout=10))['status'] == expected
+        return
+    assert run.returncode == 0, run.stderr
+    receipt = json.loads(run.stdout)
+    assert receipt['schema_version'] == 'sre.alert-worker/v4' and not claim.exists()
+    assert receipt['files'] == {p.name: sha(p.read_bytes()) for p in dest.iterdir() if p.name != 'receipt.json'}
+    assert set(receipt['files']) == {*data, 'topology-report.json'}
+    assert all(receipt[flag] is False for flag in flags)
+    assert (dest / 'rca.json').read_bytes() == data['rca.json']
+    report = json.loads((dest / 'topology-report.json').read_bytes())
+    assert report['schema_version'] == 'sre.alert-topology-report/v3'
+    assert report['files'] == {name: sha(content) for name, content in data.items()}
+    assert report['candidate']['supplied_status'] == 'unverified'
+    assert json.loads(subprocess.check_output(status, timeout=10))['status'] == 'REVIEWED'
+    offline = [sys.executable, str(DEMO / 'render_alert_topology_report.py'), '--worker-result', str(dest),
+               '--native-cli', str(native), *scope, '--expected-query', 'up', *selection]
+    assert subprocess.check_output(offline, timeout=10) == (dest / 'topology-report.json').read_bytes()
+    assert subprocess.run([*offline, '--change-timeline', str(op), '--change-window-start',
+                           '2026-12-03T00:00:00Z', '--change-window-end', '2026-12-03T00:00:01Z'],
+                          capture_output=True, timeout=10).returncode == 3
+    assert subprocess.run(worker, capture_output=True, timeout=10).returncode == 3
+    # A rehashed but promoted/misjoined summary is not a reviewed result.
+    report['pods'][0]['endpoint_ready'] = True
+    modified = raw(report)
+    (dest / 'topology-report.json').write_bytes(modified)
+    receipt['files']['topology-report.json'] = sha(modified)
+    (dest / 'receipt.json').write_bytes(raw(receipt))
+    result = subprocess.run(status, capture_output=True, timeout=10)
+    assert result.returncode == 3 and json.loads(result.stdout)['status'] == 'UNKNOWN'
+    assert subprocess.run(offline, capture_output=True, timeout=10).returncode == 3
