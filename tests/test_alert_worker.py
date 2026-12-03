@@ -1,0 +1,59 @@
+"""Worker acceptance using synthetic evidence and actual subprocesses."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'demo/go-observe/alert_worker.py'
+
+
+@pytest.mark.parametrize('fault', [None, 'changed', 'investigate', 'review', 'report'])
+def test_consume(tmp_path, fault):
+    spool, results = tmp_path / 'spool', tmp_path / 'results'
+    spool.mkdir(mode=0o700)
+    results.mkdir(mode=0o700)
+    raw, plan = b'alert bytes', b'plan bytes'
+    sha = lambda value: hashlib.sha256(value).hexdigest()
+    key = sha((sha(raw) + ':' + sha(plan)).encode('ascii'))
+    delivery = spool / ('delivery-' + key)
+    delivery.mkdir(mode=0o700)
+    (delivery / 'alert.json').write_bytes(b'changed' if fault == 'changed' else raw)
+    (delivery / 'plan.json').write_bytes(plan)
+    binary = tmp_path / 'fake-cli'
+    binary.write_text(f'#!{sys.executable}\nFAULT = {fault!r}\n' + '''import hashlib, json, pathlib, sys
+cmd = sys.argv[1]
+args = dict(zip(sys.argv[2::2], sys.argv[3::2])) if cmd != 'render-rca' else {}
+incident = {'incident_id': 'alert-1', 'summary': 'synthetic', 'severity': 'sev2'}
+evidence = [{'evidence_id': 'a'}, {'evidence_id': 'b'}]
+bundle = {'incident': incident, 'evidence': evidence, 'hypotheses': [], 'metadata': {'bundle_sha256': 'a'*64}}
+if cmd == 'investigate-alert':
+    if FAULT == 'investigate': sys.exit(3)
+    pathlib.Path(args['--out']).write_text(json.dumps(bundle))
+elif cmd == 'verify-alert-evidence':
+    if FAULT == 'review': sys.exit(3)
+    print(json.dumps({'schema_version': 'sre.alert-evidence-review/v1', 'status': 'STRUCTURALLY_LINKED', 'incident_id': 'alert-1', 'canonical_bundle_sha256': 'a'*64, 'evidence_count': 2, 'raw_alert_sha256': hashlib.sha256(pathlib.Path(args['--alert-file']).read_bytes()).hexdigest(), 'plan_file_sha256': hashlib.sha256(pathlib.Path(args['--plan']).read_bytes()).hexdigest(), 'source_authenticated': False, 'authorizes_execution': False, 'root_cause_verified': False, 'recovery_verified': False}))
+elif cmd == 'render-rca':
+    print(json.dumps({'schema_version': 'rca-report/v1', 'incident': incident, 'evidence': evidence, 'hypotheses': [], 'duplicate_evidence_ids': [], 'independently_verified': False, 'execution_authorized': FAULT == 'report'}))
+else: sys.exit(2)
+''')
+    binary.chmod(0o700)
+    args = [sys.executable, str(SCRIPT), '--delivery', str(delivery), '--results', str(results),
+            '--native-cli', str(binary), '--rca-cli', str(binary), '--cluster', 'lab',
+            '--namespace', 'demo', '--deployment', 'checkout', '--kube-api', 'http://127.0.0.1:1',
+            '--prometheus', 'http://127.0.0.1:2', '--query', 'up']
+    run = subprocess.run(args, capture_output=True, timeout=15)
+    published = results / ('delivery-' + key)
+    if fault is None:
+        assert run.returncode == 0, run.stderr
+        receipt = json.loads(run.stdout)
+        assert receipt['status'] == 'REVIEWED' and receipt['execution_authorized'] is False
+        assert receipt['files']['rca.json'] == sha((published / 'rca.json').read_bytes())
+        assert (published / 'alert.json').read_bytes() == raw
+        assert subprocess.run(args, capture_output=True, timeout=15).returncode == 3
+    else:
+        assert run.returncode == 3 and not run.stdout and not published.exists()
+        if fault != 'changed':
+            assert (results / ('.claim-' + key)).is_dir()
