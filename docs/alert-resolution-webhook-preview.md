@@ -123,3 +123,25 @@ association choice, not a statement about which incident is active or
 which delivery was first received. All authority flags stay false.
 The default, pinned, and bounded-history automatic modes remain unchanged.
 Local tests cover real HTTP/restart with a native planner double.
+
+## Indexed producer acceptance and interruption tests
+
+The existing three-scenario producer gate now uses the persistent index.
+After the actual first firing webhook, the authenticated lab client
+replays its exact bytes and sends a deliberate common-annotation variant.
+The test requires separate raw deliveries with one stable representative,
+then the actual resolved notification must archive against the original
+firing/plan, not the variant. Only the representative is investigated.
+The lab-client variant is not a second Alertmanager-produced event.
+An optional separate SRE_ALERT_EPISODE_PROOF_ROOT exports the representative
+marker, two lab-client receipts, variant bytes and plan, and resolution
+record key. The original worker and resolution proof layouts are unchanged;
+these extra artifacts are lab evidence, not signed provenance or an
+independent offline verifier.
+
+Local HTTP tests inject an OSError immediately before index publication
+and after publication but before response. Exact firing retry reuses
+the original delivery in both cases, without modifying its bytes; missing
+marker rejects resolution. These are fault-injection tests, not process
+kill, disk-loss or power-failure experiments. No automatic Worker retry
+or lifecycle closure is granted.

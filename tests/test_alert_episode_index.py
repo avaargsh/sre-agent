@@ -15,7 +15,7 @@ import alert_webhook
 sys.path.remove(str(DEMO))
 
 
-@pytest.mark.parametrize('mode', ['variants', 'restart', 'new-episode', 'missing', 'corrupt', 'wrong-scope'])
+@pytest.mark.parametrize('mode', ['variants', 'restart', 'new-episode', 'missing', 'corrupt', 'wrong-scope', 'before-index', 'after-index'])
 def test_index(tmp_path, monkeypatch, mode):
     monkeypatch.syspath_prepend(str(DEMO))
     spool, journal, index = (tmp_path / name for name in ('spool', 'journal', 'index'))
@@ -63,8 +63,35 @@ else: pathlib.Path(args['--out']).write_bytes(b'canonical plan\\n')
             assert post(resolved)[0] == 503
             assert not list(journal.iterdir())
             return
-        status, first = post(firing)
-        assert status == 202
+        if mode in ('before-index', 'after-index'):
+            from alert_episode_index import publish_once
+            import alert_episode_index
+
+            def interrupted(root, path, raw):
+                if path.name.startswith('episode-'):
+                    if mode == 'after-index':
+                        publish_once(root, path, raw)
+                    raise OSError('injected index publication interruption')
+                publish_once(root, path, raw)
+
+            with monkeypatch.context() as injected:
+                injected.setattr(alert_episode_index, 'publish_once', interrupted)
+                assert post(firing)[0] == 503
+            (original,) = spool.iterdir()
+            original_bytes = (original / 'alert.json').read_bytes()
+            assert json.loads(original_bytes) == firing
+            assert not list(journal.iterdir())
+            markers = list(index.glob('episode-*.json'))
+            assert len(markers) == (1 if mode == 'after-index' else 0)
+            if mode == 'before-index':
+                assert post(resolved)[0] == 503
+                assert not list(journal.iterdir())
+            status, first = post(firing)
+            assert status == 200 and first['delivery_sha256'] == original.name.removeprefix('delivery-')
+            assert (original / 'alert.json').read_bytes() == original_bytes
+        else:
+            status, first = post(firing)
+            assert status == 202
         status, second = post(variant)
         assert status == 202 and second['delivery_sha256'] != first['delivery_sha256']
         assert second['episode_sha256'] == first['episode_sha256']

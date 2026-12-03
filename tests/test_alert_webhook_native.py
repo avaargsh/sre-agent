@@ -83,7 +83,7 @@ def context(root, identity):
 
 
 @contextmanager
-def receiver_process(tmp_path, certificates, journal=None):
+def receiver_process(tmp_path, certificates, journal=None, index=None):
     root, pin = certificates
     spool = tmp_path / "spool"
     spool.mkdir(mode=0o700)
@@ -96,6 +96,8 @@ def receiver_process(tmp_path, certificates, journal=None):
             "--tls-client-ca-file", str(root / "ca.pem"), "--tls-client-sha256", pin]
     if journal is not None:
         args.extend(["--resolution-auto", "--resolution-journal", str(journal)])
+    if index is not None:
+        args.extend(["--episode-index", str(index)])
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
         try:
             with selectors.DefaultSelector() as selector:
@@ -127,8 +129,10 @@ def receiver(tmp_path, certificates):
 def resolved_receiver(tmp_path, certificates):
     journal = tmp_path / "resolution-journal"
     journal.mkdir(mode=0o700)
-    with receiver_process(tmp_path, certificates, journal=journal) as value:
-        yield (*value, journal)
+    index = tmp_path / "episode-index"
+    index.mkdir(mode=0o700)
+    with receiver_process(tmp_path, certificates, journal=journal, index=index) as value:
+        yield (*value, journal, index)
 
 
 def post(port, root, raw, identity="client", token="test-webhook-secret"):
@@ -481,7 +485,7 @@ def kube_lab(request, tmp_path, api_mode):
 @pytest.mark.skipif(not (ALERTMANAGER and PROMETHEUS and RCA_CLI), reason="requires real Prometheus/Alertmanager binaries and installed RCA CLI")
 def test_real_alertmanager_prometheus_rule_to_worker_rca(resolved_receiver, tmp_path, request, scrape_target, api_mode, kube_lab):
     """No direct /api/v2/alerts injection: a real scrape failure fires a rule."""
-    webhook_port, spool, pki, resolution_journal = resolved_receiver
+    webhook_port, spool, pki, resolution_journal, episode_index = resolved_receiver
     target_port, failed = scrape_target
     kube_url, kube_reads = request.getfixturevalue("sources") if kube_lab is None else (kube_lab.url, None)
     am_port, prom_port = free_port(), free_port()
@@ -600,6 +604,31 @@ scrape_configs:
                    {"cluster": "lab-a", "namespace": "golden-demo", "deployment": "checkout-api"}.items())
         assert plan.read_bytes() == native("plan-alert", "--file", alert, *TARGET, "--out", "-")
 
+        # Replay exact producer bytes as the authenticated lab client, then
+        # submit a deliberate annotation-only variant. Neither is a second
+        # producer event or an additional investigation.
+        code, first = post(webhook_port, pki, alert.read_bytes())
+        assert code == 200 and first["status"] == "REUSED"
+        assert first["representative_delivery_sha256"] == first["delivery_sha256"] == delivery.name.removeprefix("delivery-")
+        episode = first["episode_sha256"]
+        marker = episode_index / ("episode-" + episode + ".json")
+        marker_bytes = marker.read_bytes()
+        assert json.loads(marker_bytes) == {"episode_sha256": episode, "delivery_sha256": first["delivery_sha256"]}
+        variant = json.loads(alert.read_bytes())
+        variant["commonAnnotations"]["summary"] += " (authenticated lab-client variant)"
+        variant_raw = json.dumps(variant).encode("utf-8")
+        code, second = post(webhook_port, pki, variant_raw)
+        assert code == 202 and second["delivery_sha256"] != first["delivery_sha256"]
+        assert second["episode_sha256"] == episode
+        assert second["representative_delivery_sha256"] == first["delivery_sha256"]
+        assert first["transport_peer_authenticated"] is second["transport_peer_authenticated"] is True
+        assert first["source_authenticated"] is second["source_authenticated"] is False
+        variant_delivery = spool / ("delivery-" + second["delivery_sha256"])
+        assert (variant_delivery / "alert.json").read_bytes() == variant_raw
+        assert (variant_delivery / "plan.json").read_bytes() == native(
+            "plan-alert", "--file", variant_delivery / "alert.json", *TARGET, "--out", "-")
+        assert marker.read_bytes() == marker_bytes
+
         results = tmp_path / "results"
         results.mkdir(mode=0o700)
         args = [sys.executable, str(SCRIPT.with_name("alert_worker.py")), "--delivery", str(delivery),
@@ -685,7 +714,10 @@ scrape_configs:
             return None
 
         entry = wait_for("real Alertmanager resolved webhook journal", published_resolution)
-        assert len(list(spool.iterdir())) == 1
+        assert set(spool.iterdir()) == {delivery, variant_delivery}
+        assert marker.read_bytes() == marker_bytes
+        assert set(p.name for p in episode_index.iterdir()) == {"config.json", marker.name}
+        assert (variant_delivery / "alert.json").read_bytes() == variant_raw
         assert set(p.name for p in entry.iterdir()) == {"firing.json", "plan.json", "resolved.json", "receipt.json"}
         assert (entry / "firing.json").read_bytes() == proof["alert.json"]
         assert (entry / "plan.json").read_bytes() == proof["plan.json"]
@@ -715,7 +747,17 @@ scrape_configs:
         assert all(stored[key] is False for key in ("source_authenticated", "root_cause_verified",
                    "recovery_verified", "retry_authorized", "execution_authorized"))
         assert json.loads((result / "receipt.json").read_bytes()) == receipt
-        print("PASS actual resolved webhook journal and offline native plan replay", record_key)
+        episode_root = os.environ.get("SRE_ALERT_EPISODE_PROOF_ROOT")
+        if episode_root:
+            episode_out = Path(episode_root) / api_mode
+            episode_out.mkdir(mode=0o700, parents=True)
+            (episode_out / "representative.json").write_bytes(marker_bytes)
+            (episode_out / "firing-replay.json").write_text(json.dumps(first, sort_keys=True) + "\n")
+            (episode_out / "variant-receipt.json").write_text(json.dumps(second, sort_keys=True) + "\n")
+            (episode_out / "variant-alert.json").write_bytes(variant_raw)
+            (episode_out / "variant-plan.json").write_bytes((variant_delivery / "plan.json").read_bytes())
+            (episode_out / "resolution-record-key.txt").write_text(record_key + "\n")
+        print("PASS actual resolved webhook journal and indexed representative replay", record_key)
     if kube_lab:
         root = os.environ.get("SRE_ALERT_KUBE_PROOF_ROOT")
         out = Path(root) / api_mode if root else tmp_path / "proof"
