@@ -80,3 +80,46 @@ no credentials. The existing producer proof format remains unchanged.
 The CI gate is not a claim of a completed hosted run, verified production
 recovery, or actual Kind workload behavior. Local resolution lookup also
 tests real pinned mTLS with a substituted planner.
+
+## Optional persistent episode representative index
+
+For a new dedicated, empty spool and journal, create a third private
+directory (0700) and add:
+
+```bash
+--resolution-auto --resolution-journal /secure/resolution-journal \
+--episode-index /secure/episode-index
+```
+
+The index records the configured spool/journal paths and exact operator
+scope. It identifies a complete episode by domain-separated SHA-256 over
+scope, group key, sorted fingerprints, full member labels and normalized
+nanosecond start instants. The first successfully indexed firing delivery
+is its fixed representative. Distinct raw payloads (e.g. changed annotations)
+remain separately archived; later deliveries of the same episode return
+the same episode_sha256 and representative_delivery_sha256, without
+replacing the representative. A different start instant identifies a
+different episode. Resolved lookup reads the representative marker directly,
+checks its original delivery bytes and identity, and still invokes the
+existing native plan replay and resolution journal. It does not scan the
+128-entry history in indexed mode.
+
+Each marker is staged, fsynced and published by a create-only hard link;
+the parent is synced before acknowledgment. Restart with the same three
+private roots and scope preserves bindings. A missing marker or corrupt
+representative returns HTTP 503 (no fallback to another delivery);
+malformed notification returns 422. Do not delete or rewrite markers.
+The first index configuration requires empty roots; migration of historical
+spools is deliberately not automatic. The firing spool is published before
+the marker, so an interruption can leave an unindexed delivery; only a
+successful subsequent admission can establish a representative. This is
+not a transaction spanning all three roots, and deleting or entirely
+replacing trusted local storage is outside its trust model.
+
+Use a single receiver per dedicated local filesystem. This index is
+not an active incident ledger, retention engine, worker deduplication,
+multi-host lock, or verified recovery. The representative is a stable
+association choice, not a statement about which incident is active or
+which delivery was first received. All authority flags stay false.
+The default, pinned, and bounded-history automatic modes remain unchanged.
+Local tests cover real HTTP/restart with a native planner double.

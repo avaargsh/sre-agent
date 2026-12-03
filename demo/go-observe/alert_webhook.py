@@ -192,7 +192,7 @@ class PinnedTLSHTTPServer(HTTPServer):
             raise
 
 
-def make_server(port, spool, native, token, cluster, namespace, deployment, *, policy=None, resolution=None):
+def make_server(port, spool, native, token, cluster, namespace, deployment, *, policy=None, resolution=None, episode_index=None):
     spool, native = Path(spool).absolute(), Path(native).absolute()
     if (not private_dir(spool) or not native.is_file() or not os.access(native, os.X_OK)
             or not re.fullmatch(r'[!-~]{1,4096}', token) or not all((cluster, namespace, deployment))):
@@ -208,6 +208,12 @@ def make_server(port, spool, native, token, cluster, namespace, deployment, *, p
                 or spool.resolve().is_relative_to(journal.resolve())):
             raise ValueError('invalid resolution configuration')
         resolution = delivery, journal
+    indexed = None
+    if episode_index is not None:
+        if resolution is None or resolution[0] is not None:
+            raise ValueError('episode index requires automatic resolution')
+        from alert_episode_index import EpisodeIndex
+        indexed = EpisodeIndex(episode_index, spool, resolution[1], (cluster, namespace, deployment))
     expected = ('Bearer ' + token).encode('ascii')
 
     class Handler(BaseHTTPRequestHandler):
@@ -263,12 +269,21 @@ def make_server(port, spool, native, token, cluster, namespace, deployment, *, p
                     delivery, journal = resolution
                     automatic = delivery is None
                     if automatic:
-                        delivery = find_resolution_delivery(spool, raw, target)
-                        if delivery is None:
-                            return reject(422)
+                        if indexed is not None:
+                            try:
+                                episode = indexed.identity(raw, 'resolved')
+                            except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+                                return reject(422)
+                            delivery = indexed.representative(episode)
+                        else:
+                            delivery = find_resolution_delivery(spool, raw, target)
+                            if delivery is None:
+                                return reject(422)
                     code, body = admit_resolution(delivery, journal, native, raw, target)
                     if automatic and code in (200, 202):
                         body['matched_delivery_sha256'] = delivery.name.removeprefix('delivery-')
+                        if indexed is not None:
+                            body['episode_sha256'] = episode
                 else:
                     if resolution is not None and resolution[0] is None:
                         # A dedicated automatic spool admits only complete all-firing groups.
@@ -278,6 +293,9 @@ def make_server(port, spool, native, token, cluster, namespace, deployment, *, p
                         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
                             return reject(422)
                     code, body = admit(spool, native, raw, target)
+                    if indexed is not None and code in (200, 202):
+                        episode, representative = indexed.bind(raw, body['delivery_sha256'])
+                        body.update(episode_sha256=episode, representative_delivery_sha256=representative)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError, subprocess.TimeoutExpired):
                 return reject(503)
             # This is a statement about this live transport only. Frozen
@@ -304,7 +322,10 @@ def main():
     parser.add_argument('--resolution-delivery', type=Path, help='operator-selected existing firing delivery directory')
     parser.add_argument('--resolution-journal', type=Path, help='separate private resolution journal')
     parser.add_argument('--resolution-auto', action='store_true', help='find unique complete historical firing match')
+    parser.add_argument('--episode-index', type=Path, help='private local create-only episode index')
     args = parser.parse_args()
+    if args.episode_index is not None and not args.resolution_auto:
+        parser.error('episode index requires automatic resolution')
     resolution = (args.resolution_delivery, args.resolution_journal)
     if args.resolution_auto:
         if args.resolution_delivery is not None or args.resolution_journal is None:
@@ -323,7 +344,8 @@ def main():
     token = read_private(args.token_file, 4097).decode('ascii').rstrip('\n')
     with make_server(args.port, args.spool, args.native_cli, token, args.cluster,
                      args.namespace, args.deployment, policy=policy,
-                     resolution=resolution if args.resolution_auto or all(resolution) else None) as server:
+                     resolution=resolution if args.resolution_auto or all(resolution) else None,
+                     episode_index=args.episode_index) as server:
         print(json.dumps({'status': 'LISTENING', 'host': '127.0.0.1',
                           'port': server.server_port, 'mutual_tls': policy is not None}), flush=True)
         server.serve_forever()
