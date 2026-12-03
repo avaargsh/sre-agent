@@ -16,6 +16,18 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate JSON member in report")
+        result[key] = value
+    return result
+
+
+def reject_constant(_):
+    raise ValueError("nonfinite JSON constant")
+
+
 def verify(cli: Path) -> dict:
     require(cli.is_absolute(), "CLI path must be absolute")
     env = os.environ.copy()
@@ -60,9 +72,12 @@ def verify(cli: Path) -> dict:
 
             positive = run("second.json")
             require(positive.returncode == 0 and not positive.stderr, "distinct cases failed")
-            report = json.loads(positive.stdout)
+            report = json.loads(positive.stdout, object_pairs_hook=unique_object,
+                                parse_constant=reject_constant)
             metrics = report if mode else report["metrics"]
-            require(metrics == expected, "distinct case metrics mismatch")
+            require(isinstance(metrics, dict)
+                    and all(type(value) in (int, float) for value in metrics.values())
+                    and metrics == expected, "distinct case metrics mismatch")
             if not mode:
                 require(type(report["evaluation"]["automation_cases"]) is int
                         and report["evaluation"]["automation_cases"] == 2, "case count mismatch")
