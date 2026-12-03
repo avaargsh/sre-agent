@@ -372,3 +372,42 @@ also tests the integrated v4 result, compares separate admin snapshots, and
 rejects an incorrect explicitly pinned Service UID with HOLD. Its isolated
 second investigation uses a separate test result store; this is not an
 automatic retry or permission to process the same production delivery twice.
+
+## Pod Event evidence association primitive (offline)
+
+`alert_event_evidence.review_events` is a library-level review step for
+an already validated Pod inventory. It requires an operator-owned,
+independently pinned SHA-256 manifest with exact fields:
+
+```json
+{
+  "schema_version": "sre.alert-event-pins/v1",
+  "namespace": "golden-demo",
+  "incident_id": "ALERT_INCIDENT_ID",
+  "delivery_sha256": "DELIVERY_SHA256",
+  "parent_bundle_sha256": "BUNDLE_SHA256",
+  "pods": [
+    {"uid": "POD_UID", "name": "POD_NAME", "raw_sha256": "EVENT_LIST_SHA256"}
+  ]
+}
+```
+
+The ordered Pod list must match the already native-reviewed parent inventory.
+A separate event directory contains pod-0.raw.json and pod-0.report.json
+(and the equivalent pair for each of at most eight Pods). Use the existing
+capture-events and replay-events commands to produce original bytes and
+redacted receipts; independently retain and approve the input digests.
+The helper validates the exact inventory and pin, replays
+verify-events-report with each pinned Pod identity against frozen inputs,
+rejects duplicate Event UIDs across Pods and returns per-Pod warning facts
+and file digests. No event messages are copied into the projection.
+Keep raw EventList evidence private; it may include sensitive messages.
+
+An empty EventList is not a health verdict. Reason labels such as Unhealthy,
+BackOff and FailedScheduling are not automatically causal classifications.
+The existing native report has no event timestamp projection; freshness,
+incident-window ordering, occurrence counts, source authentication, root
+cause and recovery remain unverified. The helper is not yet wired into
+the integrated worker v4 report contract or a live collector acceptance
+gate. It must not modify an existing topology-report.json or worker receipt.
+Local tests use synthetic input and a native verifier double.
