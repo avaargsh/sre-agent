@@ -12,6 +12,13 @@ Evidence-first Agentic incident investigation and safe remediation, with a runna
 
 The current Go entrypoints accept original Alertmanager bytes, an operator-pinned cluster/namespace/deployment, and explicit read-only Kubernetes/Prometheus credentials. `plan-alert` produces an untrusted scoped candidate; `investigate-alert` collects a bounded v1 Evidence Bundle; `verify-alert-evidence` independently replays its structural linkage and returns `UNKNOWN` on mismatches. No part of this path approves an execution Permit or makes a production write.
 
+## Downloadable read-only preview (Linux/amd64 candidate)
+
+The Go contract job builds a commit-bound native binary and wheel, installs
+them from the archive outside the checkout, and publishes the preview only
+after synthetic replay succeeds. See [offline installation and verification](docs/readonly-preview.md).
+This is not a production release or proof of a live Kubernetes failure.
+
 ## Five-minute offline Endpoint RCA demo
 
 From a local repository checkout with Python 3.11 or later:

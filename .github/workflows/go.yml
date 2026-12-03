@@ -36,18 +36,20 @@ jobs:
           SRE_ALERT_DELIVERY_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
             go test ./cmd/sre-agent -run '^TestAlertDeliveryDedup' -count=1 -v \
             | tee "$RUNNER_TEMP/sre-exact-go/alert-delivery.log"
-      - name: Install wheel and smoke native replay to printable RCA
+      - name: Build and install smoke-test Linux amd64 readonly preview
         shell: bash
         run: |
           set -euo pipefail
-          work="$(mktemp -d "$RUNNER_TEMP/endpoint-replay.XXXXXX")"
-          trap 'rm -rf "$work"' EXIT
-          python -m pip wheel --no-deps --wheel-dir "$work/dist" .
-          python -m venv "$work/venv"
-          "$work/venv/bin/python" -m pip install --no-deps --no-index "$work"/dist/*.whl
-          python scripts/verify_replay_endpoint_rca.py \
-            --cli "$work/venv/bin/agentic-aiops" \
-            --native-cli "$RUNNER_TEMP/sre-exact-go/sre-agent" | tee "$RUNNER_TEMP/sre-exact-go/endpoint-replay-rca.log"
+          python -m pip install 'hatchling>=1.25'
+          python scripts/readonly_preview.py build \
+            --repo . --expected-sha "${{ github.sha }}" \
+            --out "$RUNNER_TEMP/sre-readonly-preview" | tee "$RUNNER_TEMP/sre-exact-go/readonly-preview.log"
+      - name: Upload tested readonly preview (synthetic only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-readonly-preview-${{ github.sha }}-linux-amd64
+          path: "${{ runner.temp }}/sre-readonly-preview/"
+          if-no-files-found: error
       - name: Upload exact-commit Go proof
         if: always()
         uses: actions/upload-artifact@v4
