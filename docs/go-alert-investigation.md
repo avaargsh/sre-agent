@@ -65,7 +65,52 @@ The disposable-kind test in `.github/workflows/go-readonly-kind.yml` uses a **sy
 ## Remaining production gates
 
 - **Authenticity**: authenticated Alertmanager ingress, hardened source identity/cluster mapping and externally pinned policy; a user-supplied scope string and raw SHA cannot attest source.
-- **Deduplication**: this CLI's stable incident ID is a correlation key only. A transactional journal or external idempotency authority is required for multiple concurrent hosts, restarted workers and retries.
+- **Deduplication**: the optional local mode below coalesces exact deliveries on a single operator-owned filesystem. The incident ID remains a correlation key; distributed idempotency, automatic crash reconciliation and an ingress lifecycle journal remain external responsibilities.
 - **Atomicity**: the three Kubernetes/Prometheus reads are not a single atomic snapshot. Reject incomplete source evidence; don't confuse a successful HTTP GET with root-cause proof or SLI recovery.
 - **Boundaries**: keep G1/G2 native-source strict JSON hardening in [PR #14](https://github.com/avaargsh/sre-agent/pull/14) distinct from this stacked PR; both require review. ACP/EngageGuard/Temporal own any future approval, scoped Permit, durable execution and action reconciliation; the SRE Agent does not grant itself writes.
 - **Acceptance**: exact-HEAD Go race/vet/build, legacy Python tests, disposable-kind original artifacts, independent reviewer and branch rule inspection. This PR stays Draft until its parent PR #15 and these gates are satisfied.
+
+## Optional local exact-delivery deduplication
+
+For an operator-owned notification spool on one local filesystem, create a
+private directory (mode 0700, no untrusted writers or symlink aliases) and
+replace `--out incident-evidence.json` in step 2 with
+`--dedup-dir /absolute/private-delivery-directory`. The two modes are mutually
+exclusive. The other flags, original alert bytes and canonical plan are still
+required on every invocation. The dedup mode accepts a bounded PromQL query
+and whole-second metric freshness budgets of at least one second.
+
+- The deterministic delivery key covers the original alert hash, plan hash,
+  scoped incident ID, operator-selected URLs/query, timeout, freshness budget
+  and absolute configured token/CA paths. It does not retain credential
+  contents. The stable incident ID groups notifications; changing the alert
+  bytes (even annotations) or configured read profile creates a distinct
+  delivery key, not a silently reused observation.
+- Query the JSON receipt on stdout: `status=COLLECTED` means this invocation
+  performed a new read-only investigation; `status=REUSED` and
+  `fresh_observation=false` mean a historical bundle was structurally reviewed
+  without any new source read. It is **not** a current-health or recovery claim.
+  Use `bundle_path` for the unchanged `verify-alert-evidence` command.
+- A create-only local claim excludes concurrent cooperating processes before
+  source reads. The bundle is reviewed before publishing it and an immutable
+  binding marker (alert/plan hashes, delivery key, canonical and file-byte
+  bundle hashes). A replay revalidates both artifacts. Corruption, partial
+  publication or an interrupted claim returns UNKNOWN (exit 3) without
+  repeating the investigation. No claim is automatically stolen.
+- A normal failed read releases its own claim so a retry can recollect. A
+  crashed worker can leave a claim and private staging directory; preserve
+  both and reconcile with the operator before removing any failed-attempt
+  material. Never remove a claim while its worker might still run. A
+  successfully published pair can be reused even if the publishing worker
+  died after committing it.
+- The receipt always denies source authentication, execution authority,
+  root-cause proof and recovery proof. A cache hit does not consult current
+  credentials; if credentials or endpoint identity change in place use a new
+  private directory for the new collection profile. Retention/rotation is
+  operator-managed. This is not a webhook server, signed provenance,
+  distributed exactly-once contract, or a replacement for ACP/Temporal.
+
+The Go contract job repeats the concurrency/negative tests with the actual
+built binary using loopback HTTP fixtures; it also kills a test-owned child
+during the first read and checks that a retry fails closed. This is process
+boundary validation, not a real Kubernetes/Alertmanager outage run.

@@ -29,6 +29,13 @@ jobs:
           python scripts/verify_exact_tree.py \
             --repo . --expected-sha "${{ github.sha }}" \
             --scope go --out-dir "${{ runner.temp }}/sre-exact-go"
+      - name: Exercise local alert delivery dedup in separate native processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRE_ALERT_DELIVERY_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+            go test ./cmd/sre-agent -run '^TestAlertDeliveryDedup' -count=1 -v \
+            | tee "$RUNNER_TEMP/sre-exact-go/alert-delivery.log"
       - name: Install wheel and smoke native replay to printable RCA
         shell: bash
         run: |
