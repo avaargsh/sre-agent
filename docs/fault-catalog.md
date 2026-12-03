@@ -31,12 +31,12 @@ fault injection, model inference, training or write authority.
 
 | Source coverage | Cases | What exists |
 | --- | ---: | --- |
-| `oracle_lab` | 8 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding |
+| `oracle_lab` | 9 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding |
 | `signal_lab` | 0 | No current signal-only case; the CrashLoop case now has an independent Oracle harness |
-| `synthetic` | 6 | Five paired test-only families and one synthetic OOM training family |
+| `synthetic` | 5 | Four paired test-only families and one synthetic OOM training family |
 | `planned` | 3 | Container creation error, node disk pressure and liveness restart storm |
 
-Seven Oracle lab cases have before/during/after harnesses (one scheduler-binding-only); the client-DNS
+Eight Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
 case has paired healthy and faulty clients rather than same-client recovery.
 An executable script may still fail in a real cluster. The audit deliberately
 reports `live_acceptance: NOT_ASSESSED` and `live_verified_case_count: null`,
@@ -161,3 +161,39 @@ The inventory does not assert live or production acceptance and cannot
 grant authority. Upgrade coverage categories only alongside real source
 and corresponding tests; attach actual run evidence separately. The
 `next_gate` for each case gives the next implementation/acceptance target.
+
+
+## Missing PVC (scheduler binding only)
+
+The disposable one-node lab first binds a no-volume control Pod, then creates a
+separate Pod referencing absent `work-data`. An independent Oracle checks a
+complete empty claim list, the target Pod's Unschedulable condition, and the
+scheduler's FailedScheduling Event for that exact missing claim. The injector
+creates a static PV and PVC, leaving binding/status to the real PV controller.
+The same target Pod UID must bind to the same node; the Oracle also checks
+both Bound phases and the PV claim reference's namespace, name and UID.
+The Go observer retains its noncausal PodUnschedulable signal; the Oracle
+replays the exact captured bytes through verify-pod-report.
+
+Run the existing isolated Kind lab (dedicated one-node cluster only):
+
+```bash
+EXPECTED_SHA="$(git rev-parse HEAD)" PROOF_DIR=/tmp/sre-pvc-proof \
+  SCHEDULING_LAB_SCENARIO=missing-pvc bash demo/go-observe/pod-scheduling-kind.sh
+```
+
+The local control-plane alternative additionally requires a verified
+kube-controller-manager binary matching the other Kubernetes components:
+
+```bash
+EXPECTED_SHA="$(git rev-parse HEAD)" PROOF_DIR=/tmp/sre-pvc-controlplane-proof \
+  SCHEDULING_LAB_SCENARIO=missing-pvc \
+  SCHEDULING_KUBE_BIN_DIR="$KUBE_BIN" SCHEDULING_ETCD_BIN="$ETCD_BIN" \
+  bash demo/go-observe/pod-scheduling-controlplane.sh
+```
+
+Replay with `pod-pvc-oracle.py verify --directory ... --expected-sha ...
+--mode control-plane-fixture --native ...` (use kind-node only for actual
+Kind evidence). No mount, storage I/O, workload health, production source
+authentication, live execution authentication, or execution authority is
+established by the receipt. The earlier paired holdout remains test-only.

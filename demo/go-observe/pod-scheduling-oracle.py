@@ -86,7 +86,9 @@ def node(raw):
             "allocatable_mcpu": cpu(status["allocatable"]["cpu"])}
 
 
-def event(raw, name, uid, phase, node_name):
+def event(raw, name, uid, phase, node_name, namespace=NS, failure=None):
+    if failure is None:
+        failure = cpu_failure
     data = decode(raw)
     require(data["apiVersion"] == "v1" and data["kind"] == "EventList" and
             data["metadata"].get("continue", "") == "" and len(data["items"]) <= 128,
@@ -95,9 +97,9 @@ def event(raw, name, uid, phase, node_name):
     for item in data["items"]:
         ref, meta = item["involvedObject"], item["metadata"]
         event_uid = ident(meta["uid"])
-        require(event_uid not in seen and meta["namespace"] == NS and
+        require(event_uid not in seen and meta["namespace"] == namespace and
                 (ref["apiVersion"], ref["kind"], ref["namespace"], ref["name"], ref["uid"]) ==
-                ("v1", "Pod", NS, name, uid), "Event identity mismatch")
+                ("v1", "Pod", namespace, name, uid), "Event identity mismatch")
         seen.add(event_uid)
         reporters = {r for r in (item.get("source", {}).get("component"),
                                   item.get("reportingComponent")) if r}
@@ -105,9 +107,9 @@ def event(raw, name, uid, phase, node_name):
             continue
         message = item.get("message", "")
         if phase == "during":
-            if item.get("type") == "Warning" and item.get("reason") == "FailedScheduling" and cpu_failure(message):
+            if item.get("type") == "Warning" and item.get("reason") == "FailedScheduling" and failure(message):
                 matches.append(event_uid)
-        elif item.get("type") == "Normal" and item.get("reason") == "Scheduled" and message == f"Successfully assigned {NS}/{name} to {node_name}":
+        elif item.get("type") == "Normal" and item.get("reason") == "Scheduled" and message == f"Successfully assigned {namespace}/{name} to {node_name}":
             matches.append(event_uid)
     require(bool(matches), "no matching scheduler Event")
     return sorted(matches)
@@ -158,6 +160,18 @@ def pod_phase(raw, phase, capacity):
             "cpu": request, "bound_node": obj["spec"].get("nodeName", ""), "pod_phase": status["phase"]}
 
 
+def validate_observer(raw, facts, namespace, name):
+    require(canonical(decode(raw["pod.json"])) == canonical(decode(raw["observer.json"])), "observer/admin disagreement")
+    report = decode(raw["report.json"])
+    require(report["schema_version"] == "sre.pod-diagnosis/v1" and
+            report["target"] == {"Namespace": namespace, "Name": name, "UID": facts["uid"]} and
+            report["resource_version"] == facts["resource_version"] and report["raw_sha256"] == digest(raw["observer.json"]) and
+            report["source_authenticated"] is False and report["assessment"]["root_cause_verified"] is False and
+            report["assessment"]["recovery_verified"] is False and report["assessment"]["status"] == "SIGNALS_PRESENT" and
+            report["assessment"]["findings"] == [{"container": "", "code": "PodUnschedulable", "temporal_scope": "current"}],
+            "native report must remain a noncausal Pod-level signal")
+
+
 def capture_phase(root, phase, capacity):
     path = root / phase
     expected = {"pod.json", "events.json"} | ({"observer.json", "report.json"} if phase == "during" else set())
@@ -167,15 +181,7 @@ def capture_phase(root, phase, capacity):
     facts = pod_phase(raw["pod.json"], phase, capacity)
     facts["event_uids"] = event(raw["events.json"], "cpu-" + phase, facts["uid"], phase, capacity["name"])
     if phase == "during":
-        require(canonical(decode(raw["pod.json"])) == canonical(decode(raw["observer.json"])), "observer/admin disagreement")
-        report = decode(raw["report.json"])
-        require(report["schema_version"] == "sre.pod-diagnosis/v1" and
-                report["target"] == {"Namespace": NS, "Name": "cpu-during", "UID": facts["uid"]} and
-                report["resource_version"] == facts["resource_version"] and report["raw_sha256"] == digest(raw["observer.json"]) and
-                report["source_authenticated"] is False and report["assessment"]["root_cause_verified"] is False and
-                report["assessment"]["recovery_verified"] is False and report["assessment"]["status"] == "SIGNALS_PRESENT" and
-                report["assessment"]["findings"] == [{"container": "", "code": "PodUnschedulable", "temporal_scope": "current"}],
-                "native report must remain a noncausal Pod-level signal")
+        validate_observer(raw, facts, NS, "cpu-during")
     facts["sha256"] = {name: digest(data) for name, data in sorted(raw.items())}
     return facts, raw
 
@@ -185,7 +191,10 @@ def phase_data(root, phase, capacity):
     return facts
 
 
-def review(root, sha, mode, native):
+def review(root, sha, mode, native, *, capture=None, pair=None, namespace=NS,
+           target="cpu-during", verdict="MATCHED_CONTROLLED_CPU_SCHEDULING_RECOVERY"):
+    if capture is None:
+        capture = capture_phase
     require(re.fullmatch(r"[a-f0-9]{40}", sha), "invalid checkout SHA")
     require(mode in ("kind-node", "control-plane-fixture"), "invalid lab mode")
     expected = set(PHASES) | {"nodes-before.json", "nodes-after.json"}
@@ -194,11 +203,14 @@ def review(root, sha, mode, native):
     before, after = (read(root / f"nodes-{phase}.json") for phase in ("before", "after"))
     capacity = node(before)
     require(capacity == node(after), "node identity/capacity changed")
-    captures = {phase: capture_phase(root, phase, capacity) for phase in PHASES}
+    captures = {phase: capture(root, phase, capacity) for phase in PHASES}
     observations = {phase: item[0] for phase, item in captures.items()}
-    require(len({v["uid"] for v in observations.values()}) == 3 and
-            len({v["normalized_spec_sha256"] for v in observations.values()}) == 1,
-            "replacement identity/spec mismatch")
+    if pair is None:
+        require(len({v["uid"] for v in observations.values()}) == 3 and
+                len({v["normalized_spec_sha256"] for v in observations.values()}) == 1,
+                "replacement identity/spec mismatch")
+    else:
+        pair(observations)
     fault = observations["during"]
     # Replay exactly the captured, hashed bytes, not a second read of mutable
     # input files. The private report path is inaccessible to the lab writer.
@@ -206,7 +218,7 @@ def review(root, sha, mode, native):
     with tempfile.TemporaryDirectory(prefix="sre-scheduler-replay-") as directory:
         report_path = Path(directory) / "report.json"
         report_path.write_bytes(raw["report.json"])
-        result = subprocess.run([str(native), "verify-pod-report", "--namespace", NS, "--pod", "cpu-during",
+        result = subprocess.run([str(native), "verify-pod-report", "--namespace", namespace, "--pod", target,
                                  "--uid", fault["uid"], "--sha256", fault["sha256"]["observer.json"],
                                  "--report", str(report_path)], input=raw["observer.json"],
                                 capture_output=True, timeout=10)
@@ -220,7 +232,7 @@ def review(root, sha, mode, native):
                 and all(read(path / name) == data for name, data in snapshot.items()),
                 "phase evidence changed during replay")
     receipt = {"schema_version": "sre.scheduling-lab/v1", "git_sha": sha, "lab_mode": mode,
-               "verdict": "MATCHED_CONTROLLED_CPU_SCHEDULING_RECOVERY", "scope": "scheduler_binding_only",
+               "verdict": verdict, "scope": "scheduler_binding_only",
                "node": capacity, "node_source_sha256": {"before": digest(before), "after": digest(after)},
                "observations": observations, "native_report_replayed": True, "workload_recovery_verified": False,
                "source_authenticated": False, "live_execution_authenticated": False,

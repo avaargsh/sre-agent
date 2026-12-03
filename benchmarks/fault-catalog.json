@@ -234,13 +234,33 @@
       "id": "missing-pvc",
       "title": "Missing PersistentVolumeClaim",
       "mechanism": "Pod references a missing claim; distinguish from unrelated scheduling faults.",
-      "coverage": "synthetic",
-      "lab": null,
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-scheduling-kind.sh"
+        ],
+        "markers": [
+          "missing-pvc",
+          "capture_phase before",
+          "capture_phase during",
+          "capture_phase after",
+          "MATCHED_CONTROLLED_MISSING_PVC_SCHEDULING_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-pvc-oracle.py",
+        "fixture": "demo/go-observe/pod-pvc-fixtures.yaml"
+      },
       "dataset": {
         "kind": "paired_holdout",
         "family": "holdout-volume-missing-claim"
       },
-      "next_gate": "Create disposable missing-claim workload; verify Pod condition, claim identity and recovery independently."
+      "next_gate": "Verify real one-node Kind missing-claim rejection and same-Pod scheduling after independently bound PV/PVC; separately verify mount, data access and application recovery."
     },
     {
       "id": "readiness-wrong-port",
