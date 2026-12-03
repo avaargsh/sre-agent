@@ -283,7 +283,7 @@ def test_native_mtls_spool_to_worker_rca(receiver, tmp_path, sources):
             "--kube-api", url, "--prometheus", url, "--query", QUERY]
     execution = subprocess.run(args, check=True, capture_output=True, timeout=30)
     receipt = json.loads(execution.stdout)
-    assert receipt["status"] == "REVIEWED"
+    assert receipt["status"] == "REVIEWED" and receipt["schema_version"] == "sre.alert-worker/v2"
     assert all(receipt[key] is False for key in ("source_authenticated", "root_cause_verified", "recovery_verified", "execution_authorized"))
     assert len(reads) == 3
     (result,) = results.iterdir()
@@ -592,7 +592,7 @@ scrape_configs:
         worker = subprocess.run(args, capture_output=True, timeout=30)
         assert worker.returncode == 0, worker.stderr.decode(errors="replace")
         receipt = json.loads(worker.stdout)
-        assert receipt["status"] == "REVIEWED"
+        assert receipt["status"] == "REVIEWED" and receipt["schema_version"] == "sre.alert-worker/v2"
         if kube_reads is not None:
             assert len(kube_reads) == 2
         result = results / delivery.name
@@ -602,6 +602,22 @@ scrape_configs:
             proof[name] = raw
         proof["worker-receipt.json"] = (result / "receipt.json").read_bytes()
         bundle = json.loads(proof["evidence.json"])
+        report = json.loads(proof["rca.json"])
+        assert bundle["hypotheses"] == []
+        hypotheses = report["hypotheses"]
+        if kube_lab:
+            expected_id = "alert-scale-zero" if api_mode == "scale-zero" else "alert-zero-ready-running"
+            kube_id = next(item["evidence_id"] for item in bundle["evidence"] if item["source"] == "kubernetes")
+            assert len(hypotheses) == 1
+            hypothesis = hypotheses[0]
+            assert hypothesis["hypothesis_id"] == expected_id and hypothesis["supplied_status"] == "unverified"
+            assert hypothesis["evidence_ids"] == [kube_id] and hypothesis["references_resolved"] is True
+            assert hypothesis["missing_evidence_ids"] == hypothesis["ambiguous_evidence_ids"] == []
+            if api_mode == "readiness":
+                assert "does not establish a readiness probe failure" in hypothesis["statement"]
+        else:
+            assert hypotheses == []
+        assert report["independently_verified"] is report["execution_authorized"] is False
         metrics = [item for item in bundle["evidence"] if item["source"] == "prometheus"]
         assert len(metrics) == 1
         attrs = metrics[0]["attributes"]
@@ -661,16 +677,22 @@ scrape_configs:
 
     mutations = ["bytes", "repinned-recovery", "repinned-fingerprint", "repinned-start-time"]
     if kube_lab:
-        mutations.append("repinned-kube-fault")
+        mutations.extend(("repinned-kube-fault", "repinned-candidate-omission", "repinned-candidate-promotion"))
     for mode in mutations:
         tampered = tmp_path / f"tampered-{mode}"
         shutil.copytree(out, tampered)
         name = "alertmanager-firing.json" if mode in ("repinned-fingerprint", "repinned-start-time") else "recovered-query.json"
         if mode == "repinned-kube-fault":
             name = "fault-deployment.json"
+        if mode.startswith("repinned-candidate-"):
+            name = "rca.json"
         target = tampered / name
         obj = json.loads(target.read_bytes())
-        if mode == "repinned-kube-fault":
+        if mode == "repinned-candidate-omission":
+            obj["hypotheses"] = []
+        elif mode == "repinned-candidate-promotion":
+            obj["hypotheses"][0]["supplied_status"] = "supported"
+        elif mode == "repinned-kube-fault":
             obj["status"]["readyReplicas"] = 2
         elif mode == "repinned-start-time":
             obj[0]["startsAt"] = "2000-01-01T00:00:00Z"
@@ -683,6 +705,12 @@ scrape_configs:
             marker = tampered / "manifest.json"
             manifest = json.loads(marker.read_bytes())
             manifest["files"][name] = file_hash(target)
+            if mode.startswith("repinned-candidate-"):
+                worker_marker = tampered / "worker-receipt.json"
+                worker_receipt = json.loads(worker_marker.read_bytes())
+                worker_receipt["files"][name] = file_hash(target)
+                worker_marker.write_text(json.dumps(worker_receipt))
+                manifest["files"][worker_marker.name] = file_hash(worker_marker)
             marker.write_text(json.dumps(manifest))
         rejected = subprocess.run([*verifier, "--proof", str(tampered)], capture_output=True, timeout=20)
         assert rejected.returncode == 3 and not rejected.stdout

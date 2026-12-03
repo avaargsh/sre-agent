@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from alert_webhook import private_dir, read_private, MAX_ALERT, MAX_PLAN
-from verify_alert_rca import unique, reject_constant, verify
+from verify_alert_rca import unique, reject_constant, verify, WORKER_SCHEMAS
 
 FLAGS = ('source_authenticated', 'root_cause_verified', 'recovery_verified', 'execution_authorized')
 LIMITS = {'alert.json': MAX_ALERT, 'plan.json': MAX_PLAN, 'evidence.json': 16 << 20,
@@ -60,13 +60,14 @@ def inspect(delivery, results):
         receipt_raw = read_private(dest / 'receipt.json', 4096)
         receipt = decode(receipt_raw)
         require(set(receipt) == {'schema_version', 'status', 'delivery_sha256', 'files', *FLAGS}
-                and receipt['schema_version'] == 'sre.alert-worker/v1' and receipt['status'] == 'REVIEWED'
+                and receipt['schema_version'] in WORKER_SCHEMAS and receipt['status'] == 'REVIEWED'
                 and receipt['delivery_sha256'] == key and all(receipt[k] is False for k in FLAGS)
                 and receipt['files'] == {name: sha(content) for name, content in files.items()}
                 and files['alert.json'] == raw and files['plan.json'] == plan)
         review = decode(files['review.json'])
         require(review['raw_alert_sha256'] == sha(raw) and review['plan_file_sha256'] == sha(plan))
-        verify(decode(files['evidence.json']), review, decode(files['rca.json']))
+        verify(decode(files['evidence.json']), review, decode(files['rca.json']),
+               worker_schema=receipt['schema_version'])
         require(all(read_private(dest / name, limit) == files[name] for name, limit in LIMITS.items())
                 and read_private(dest / 'receipt.json', 4096) == receipt_raw)
         state = 'REVIEWED'

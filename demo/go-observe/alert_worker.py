@@ -82,17 +82,29 @@ def consume(args):
         run(args.native_cli, ['verify-alert-evidence', *scope, '--bundle', bundle,
                               '--expected-query', args.query], stage, review)
         review_raw = read_private(review, MAX_OUTPUT)
-        run(args.rca_cli, ['render-rca', bundle, '--format', 'json'], stage, report)
+        # The native v1 observation remains frozen and has zero hypotheses.
+        # Render only a transient derived input; do not copy its digest or
+        # allow an offline candidate to become part of the native evidence.
+        observation = verify_alert_rca.read(bundle)
+        projected = {'incident': observation['incident'], 'evidence': observation['evidence'],
+                     'hypotheses': verify_alert_rca.diagnostic_hypotheses(observation)}
+        render_input = stage / '.diagnostic-input.json'
+        projection_raw = json.dumps(projected, allow_nan=False).encode('utf-8')
+        write(render_input, projection_raw)
+        run(args.rca_cli, ['render-rca', render_input, '--format', 'json'], stage, report)
+        require(read_private(render_input, MAX_OUTPUT) == projection_raw)
+        render_input.unlink()
         report_raw = read_private(report, MAX_OUTPUT)
         require(read_private(alert, MAX_ALERT) == raw and read_private(frozen, MAX_PLAN) == plan
                 and read_private(bundle, MAX_OUTPUT) == evidence_raw
                 and read_private(review, MAX_OUTPUT) == review_raw)
         checked = verify_alert_rca.read(review)
         require(checked['raw_alert_sha256'] == sha(raw) and checked['plan_file_sha256'] == sha(plan))
-        verify_alert_rca.verify(verify_alert_rca.read(bundle), checked, verify_alert_rca.read(report))
+        verify_alert_rca.verify(verify_alert_rca.read(bundle), checked, verify_alert_rca.read(report),
+                                worker_schema=verify_alert_rca.DIAGNOSTIC_WORKER)
         files = {p.name: sha(content) for p, content in ((alert, raw), (frozen, plan),
                  (bundle, evidence_raw), (review, review_raw), (report, report_raw))}
-        receipt = {'schema_version': 'sre.alert-worker/v1', 'status': 'REVIEWED', 'delivery_sha256': key,
+        receipt = {'schema_version': verify_alert_rca.DIAGNOSTIC_WORKER, 'status': 'REVIEWED', 'delivery_sha256': key,
                    'files': files, 'source_authenticated': False, 'root_cause_verified': False,
                    'recovery_verified': False, 'execution_authorized': False}
         write(stage / 'receipt.json', (json.dumps(receipt, sort_keys=True) + '\n').encode())

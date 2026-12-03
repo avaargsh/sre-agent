@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from alert_webhook import read_private, private_dir
-from verify_alert_rca import require, reject_constant, unique, verify
+from verify_alert_rca import require, reject_constant, unique, verify, WORKER_SCHEMAS
 
 MAX_BYTES = 16 << 20
 QUERY = 'max(up{job="checkout-lab"})'
@@ -157,7 +157,7 @@ def verify_proof(proof, native, expected_sha):
             and alert["alerts"][0]["annotations"] == am[0]["annotations"] == firing[0]["annotations"])
     key = sha((sha(raw["alert.json"]) + ":" + sha(raw["plan.json"])).encode("ascii"))
     worker = data["worker-receipt.json"]
-    require(worker["schema_version"] == "sre.alert-worker/v1" and worker["status"] == "REVIEWED"
+    require(worker["schema_version"] in WORKER_SCHEMAS and worker["status"] == "REVIEWED"
             and worker["delivery_sha256"] == manifest["delivery_sha256"] == key
             and worker["files"] == {name: sha(raw[name]) for name in WORKER}
             and all(worker[name] is False for name in ("source_authenticated", "root_cause_verified", "recovery_verified", "execution_authorized")))
@@ -168,7 +168,7 @@ def verify_proof(proof, native, expected_sha):
     require(len(samples) == 1 and samples[0]["metric"] == {} and samples[0]["value"] == "0"
             and type(samples[0]["timestamp"]) in (int, float)
             and times[1] <= samples[0]["timestamp"] <= times[2])
-    verify(bundle, review, report)
+    verify(bundle, review, report, worker_schema=worker["schema_version"])
     if kube:
         verify_kube(data, manifest, bundle)
 
