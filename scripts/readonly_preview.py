@@ -23,7 +23,7 @@ import tempfile
 
 WHEEL = "wheel/agentic_aiops-0.1.0-py3-none-any.whl"
 NATIVE = "bin/sre-agent"
-FILES = {
+FILES_V1 = {
     NATIVE: 0o755, WHEEL: 0o644, "LICENSE": 0o644, "README.md": 0o644,
     "scripts/verify_installed_evaluation.py": 0o644,
     "scripts/verify_installed_endpoint.py": 0o644,
@@ -31,6 +31,34 @@ FILES = {
     "cmd/sre-agent/testdata/synthetic-endpoint-replay/scale-zero.json": 0o644,
     "cmd/sre-agent/testdata/synthetic-endpoint-replay/readiness.json": 0o644,
     "benchmarks/scenarios/checkout-latency.json": 0o644,
+}
+# v2 preserves the original offline Endpoint demo and installs the existing
+# one-shot alert workflow; no cluster credentials or recorded raw live data.
+ALERT_ENTRYPOINTS = (
+    "alert_webhook.py", "alert_worker.py", "alert_status.py",
+    "alert_resolution.py", "alert_resolution_journal.py", "verify_alert_rca.py",
+    "render_alert_topology_report.py",
+)
+ALERT_MODULES = (
+    "alert_episode_index.py", "alert_change_timeline.py", "alert_event_evidence.py",
+    "verify_alert_delivery.py", "verify_real_producer_proof.py",
+    "verify_alert_ownership_proof.py", "verify_alert_service_proof.py",
+    "verify_alert_episode_proof.py",
+)
+ALERT_RBAC = (
+    "sre-agent-readonly-rbac.yaml", "sre-agent-ownership-rbac.yaml",
+    "sre-agent-service-topology-rbac.yaml",
+)
+ALERT_DOCS = (
+    "alert-webhook-preview.md", "alert-worker-preview.md", "alert-status-preview.md",
+    "alert-resolution-preview.md", "alert-resolution-journal-preview.md",
+    "alert-resolution-webhook-preview.md", "go-change-timeline.md",
+)
+FILES = {
+    **FILES_V1,
+    **{"demo/go-observe/" + name: 0o644 for name in (*ALERT_ENTRYPOINTS, *ALERT_MODULES, *ALERT_RBAC)},
+    **{"docs/" + name: 0o644 for name in ALERT_DOCS},
+    "demo/go-changes/reader-role.yaml": 0o644,
 }
 MAX_ARCHIVE = 24 << 20
 MAX_EXPANDED = 32 << 20
@@ -73,16 +101,23 @@ def read_regular(path, limit):
             os.close(fd)
 
 
+def inventory(files):
+    if set(files) == set(FILES):
+        return FILES, "v2"
+    require(set(files) == set(FILES_V1), "unexpected preview inventory")
+    return FILES_V1, "v1"
+
+
 def manifest_for(commit, tree, files):
     require(SHA.fullmatch(commit) and SHA.fullmatch(tree), "invalid Git identity")
-    require(set(files) == set(FILES), "unexpected preview inventory")
+    modes, version = inventory(files)
     require(all(0 < len(raw) <= MAX_FILE for raw in files.values()), "invalid preview file size")
     return {
-        "schema_version": "sre.readonly-preview/v1", "source_commit": commit,
+        "schema_version": "sre.readonly-preview/" + version, "source_commit": commit,
         "source_tree": tree, "platform": "linux-amd64", "python_requires": ">=3.11",
         "synthetic_demo": True, "source_authenticated": False, "root_cause_verified": False,
         "recovery_verified": False, "execution_authorized": False, "production_eligible": False,
-        "files": {name: {"sha256": sha256(raw), "size_bytes": len(raw), "mode": FILES[name]}
+        "files": {name: {"sha256": sha256(raw), "size_bytes": len(raw), "mode": modes[name]}
                   for name, raw in files.items()},
     }
 
@@ -125,8 +160,9 @@ def verify_archive(raw, pin, expected_commit):
                 data = stream.read(max_size + 1)
             require(len(data) == member.size, "archive member size mismatch")
             files[name] = data
-    require(set(files) == set(FILES) | {"manifest.json"}, "incomplete archive inventory")
+    require("manifest.json" in files, "missing archive manifest")
     manifest_raw = files.pop("manifest.json")
+    inventory(files)
     manifest = json.loads(manifest_raw)
     require(type(manifest) is dict and manifest.get("source_commit") == expected_commit,
             "source commit mismatch")
@@ -158,7 +194,48 @@ def run(args, cwd, *, env=None, timeout=180):
     return result.stdout
 
 
+def alert_smoke(root, work, python, native, env):
+    scripts = root / "demo/go-observe"
+    for entrypoint in ALERT_ENTRYPOINTS:
+        run([python, scripts / entrypoint, "--help"], work, env=env)
+    # An actual native plan and packaged admission function, with a synthetic
+    # alert and no HTTP listener, source collection, or cluster credentials.
+    spool, results = work / "spool", work / "results"
+    spool.mkdir(mode=0o700)
+    results.mkdir(mode=0o700)
+    source = """import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from alert_webhook import admit
+target = ('preview', 'golden-demo', 'checkout-api')
+labels = dict(zip(('cluster', 'namespace', 'deployment'), target))
+raw = json.dumps({'status': 'firing', 'groupKey': 'preview-worker',
+                  'commonLabels': {**labels, 'alertname': 'PreviewAlert', 'severity': 'sev2'},
+                  'commonAnnotations': {'summary': 'synthetic packaged alert'},
+                  'alerts': [{'status': 'firing', 'fingerprint': '0123456789abcdef', 'labels': labels}]}).encode()
+spool, native = Path(sys.argv[2]), Path(sys.argv[3])
+code, first = admit(spool, native, raw, target)
+again, second = admit(spool, native, raw, target)
+assert code == 202 and again == 200 and first['status'] == 'ACCEPTED' and second['status'] == 'REUSED'
+assert first['delivery_sha256'] == second['delivery_sha256']
+assert all(item[k] is False for item in (first, second) for k in ('source_authenticated', 'execution_authorized', 'investigation_started'))
+print(json.dumps({'delivery_sha256': first['delivery_sha256'], 'admission': first['status'], 'exact_replay': second['status']}))
+"""
+    admission = json.loads(run([python, "-c", source, scripts, spool, native], work, env=env))
+    delivery = spool / ("delivery-" + admission["delivery_sha256"])
+    status = json.loads(run([python, scripts / "alert_status.py", "--delivery", delivery,
+                             "--results", results], work, env=env))
+    require(status["delivery_sha256"] == admission["delivery_sha256"] and status["status"] == "PENDING"
+            and all(status[k] is False for k in ("source_authenticated", "root_cause_verified",
+                                                "recovery_verified", "retry_authorized", "execution_authorized"))
+            and not list(results.iterdir()), "packaged local status smoke rejected")
+    return {"entrypoints": list(ALERT_ENTRYPOINTS), "admission": admission["admission"],
+            "exact_replay": admission["exact_replay"], "local_status": status["status"],
+            "source_collection": False, "execution_authorized": False}
+
+
 def smoke(files):
+    modes, version = inventory(files)
     require(platform.system() == "Linux" and platform.machine() == "x86_64",
             "smoke requires Linux/amd64")
     with tempfile.TemporaryDirectory(prefix="sre-preview-smoke-") as temp:
@@ -170,7 +247,7 @@ def smoke(files):
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as stream:
                 stream.write(data)
-            path.chmod(FILES[name])
+            path.chmod(modes[name])
         env = clean_env()
         venv = work / "venv"
         run([sys.executable, "-m", "venv", venv], work, env=env)
@@ -192,8 +269,11 @@ def smoke(files):
         receipt = json.loads(run([native, "verify-bundle", "--scenario", "--file",
                                   root / "benchmarks/scenarios/checkout-latency.json"], work, env=env))
         require(receipt.get("status") == "STRUCTURALLY_VALID", "native bundle smoke rejected")
-        return {"status": "PASS", "synthetic": True, "production_eligible": False,
-                "checks": cases, "native_bundle_status": receipt["status"]}
+        result = {"status": "PASS", "synthetic": True, "production_eligible": False,
+                  "checks": cases, "native_bundle_status": receipt["status"]}
+        if version == "v2":
+            result["alert_worker_smoke"] = alert_smoke(root, work, python, native, env)
+        return result
 
 
 def git(repo, *args):
@@ -257,7 +337,7 @@ def build(repo, commit, out):
             stream.write(raw)
         with (out / f"{name}.sha256").open("x", encoding="ascii") as stream:
             stream.write(f"{pin}  {name}\n")
-        receipt = {"schema_version": "sre.readonly-preview-smoke/v1", "source_commit": commit,
+        receipt = {"schema_version": "sre.readonly-preview-smoke/" + inventory(files)[1], "source_commit": commit,
                    "source_tree": tree, "archive_sha256": pin, "archive": name, **result}
         with (out / "verification.json").open("xb") as stream:
             stream.write(canonical(receipt))

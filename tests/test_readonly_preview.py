@@ -57,6 +57,7 @@ def test_archive_roundtrip_is_stable_and_denies_authority(files):
     assert raw == preview.make_archive(COMMIT, TREE, dict(reversed(list(files.items()))))
     manifest, recovered = verify(raw)
     assert recovered == files
+    assert manifest["schema_version"] == "sre.readonly-preview/v2"
     assert manifest["source_commit"] == COMMIT and manifest["source_tree"] == TREE
     assert manifest["platform"] == "linux-amd64"
     assert manifest["synthetic_demo"] is True
@@ -128,3 +129,23 @@ def test_nonregular_archive_and_stale_output(tmp_path):
     empty.mkdir()
     with pytest.raises(ValueError, match="new output directory"):
         preview.build(tmp_path, COMMIT, empty)
+
+
+def test_historical_v1_package_remains_verifiable(files):
+    old = {name: files[name] for name in preview.FILES_V1}
+    manifest, recovered = verify(preview.make_archive(COMMIT, TREE, old))
+    assert manifest["schema_version"] == "sre.readonly-preview/v1"
+    assert recovered == old
+    # A v2 manifest cannot silently claim a v1 subset.
+    raw = archive_parts(old, change_manifest=lambda data: data.replace(b'preview/v1', b'preview/v2'))
+    with pytest.raises(ValueError, match="manifest"):
+        verify(raw)
+
+
+@pytest.mark.parametrize("name", ["alert_worker.py", "alert_status.py", "alert_episode_index.py",
+                                  "alert_change_timeline.py", "render_alert_topology_report.py",
+                                  "sre-agent-ownership-rbac.yaml"])
+def test_v2_requires_complete_worker_inventory(files, name):
+    raw = archive_parts(files, skip="demo/go-observe/" + name)
+    with pytest.raises(ValueError, match="inventory|manifest"):
+        verify(raw)

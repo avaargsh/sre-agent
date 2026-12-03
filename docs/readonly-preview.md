@@ -2,7 +2,10 @@
 
 This package is a **development preview**, with synthetic Endpoint replay
 fixtures, a Go CLI built with CGO disabled, a Python wheel without runtime
-dependencies, and a content inventory. It is not a production release,
+dependencies, and a content inventory. Package schema v2 also includes the
+existing one-shot alert receiver, worker v4, local status, topology/rollout
+replay scripts and scoped RBAC examples. It contains no live credentials or
+raw production observations. Historical v1 archives remain verifiable. It is not a production release,
 permission boundary, source authentication, verified root cause or verified
 recovery. Only the read-only/offline workflow is accepted here. Do not run
 against a live cluster without separate authorization and scoped credentials.
@@ -47,3 +50,36 @@ python3 scripts/readonly_preview.py verify \
 The original fixture archives are synthetic. Successful native replay shows
 recomputed observations and digest-linked unverified hypotheses, not a
 real Kubernetes fault or independent root-cause or recovery proof.
+
+
+## Installed alert investigation (preview package v2)
+
+From the extracted package, use the same native and installed Python CLI
+without building from source:
+
+```bash
+.venv/bin/python demo/go-observe/alert_webhook.py --help
+.venv/bin/python demo/go-observe/alert_worker.py --help
+.venv/bin/python demo/go-observe/alert_status.py --help
+.venv/bin/python demo/go-observe/render_alert_topology_report.py --help
+```
+
+Follow the [loopback admission guide](docs/alert-webhook-preview.md) and
+[one-shot worker guide](docs/alert-worker-preview.md), substituting the
+absolute paths `$PWD/bin/sre-agent` and
+`$PWD/.venv/bin/agentic-aiops` for the development binaries. The packaged
+RBAC examples are in `demo/go-observe/`; apply them only to an independently
+authorized, isolated test namespace. The optional ownership and Service
+readers are never auto-applied. The optional timeline uses the separate
+`demo/go-changes/reader-role.yaml`. The full disposable Golden workload
+setup remains in the source repository. No automatic repairs, retries or production
+deployment are enabled.
+
+The v2 package's offline smoke checks all included operator entrypoints,
+admits a synthetic alert with the actual native planner, verifies exact
+delivery reuse and observes a private PENDING result store without querying
+Kubernetes or Prometheus. It does **not** run a live worker investigation,
+prove a fault or recovery, establish source identity, or release a claim.
+A separately obtained native control-plane/Kind proof must be evaluated
+against its own exact source revision and scope. Do not expose the local
+Python receiver as a production ingress.
