@@ -82,8 +82,8 @@ def context(root, identity):
     return ctx
 
 
-@pytest.fixture
-def receiver(tmp_path, certificates):
+@contextmanager
+def receiver_process(tmp_path, certificates, journal=None):
     root, pin = certificates
     spool = tmp_path / "spool"
     spool.mkdir(mode=0o700)
@@ -94,6 +94,8 @@ def receiver(tmp_path, certificates):
             "--spool", str(spool), "--token-file", str(token), *TARGET,
             "--tls-cert-file", str(root / "server.pem"), "--tls-key-file", str(root / "server.key"),
             "--tls-client-ca-file", str(root / "ca.pem"), "--tls-client-sha256", pin]
+    if journal is not None:
+        args.extend(["--resolution-auto", "--resolution-journal", str(journal)])
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
         try:
             with selectors.DefaultSelector() as selector:
@@ -113,6 +115,20 @@ def receiver(tmp_path, certificates):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
+
+
+@pytest.fixture
+def receiver(tmp_path, certificates):
+    with receiver_process(tmp_path, certificates) as value:
+        yield value
+
+
+@pytest.fixture
+def resolved_receiver(tmp_path, certificates):
+    journal = tmp_path / "resolution-journal"
+    journal.mkdir(mode=0o700)
+    with receiver_process(tmp_path, certificates, journal=journal) as value:
+        yield (*value, journal)
 
 
 def post(port, root, raw, identity="client", token="test-webhook-secret"):
@@ -463,9 +479,9 @@ def kube_lab(request, tmp_path, api_mode):
       for mode in ("scale-zero", "readiness")],
 ])
 @pytest.mark.skipif(not (ALERTMANAGER and PROMETHEUS and RCA_CLI), reason="requires real Prometheus/Alertmanager binaries and installed RCA CLI")
-def test_real_alertmanager_prometheus_rule_to_worker_rca(receiver, tmp_path, request, scrape_target, api_mode, kube_lab):
+def test_real_alertmanager_prometheus_rule_to_worker_rca(resolved_receiver, tmp_path, request, scrape_target, api_mode, kube_lab):
     """No direct /api/v2/alerts injection: a real scrape failure fires a rule."""
-    webhook_port, spool, pki = receiver
+    webhook_port, spool, pki, resolution_journal = resolved_receiver
     target_port, failed = scrape_target
     kube_url, kube_reads = request.getfixturevalue("sources") if kube_lab is None else (kube_lab.url, None)
     am_port, prom_port = free_port(), free_port()
@@ -487,7 +503,7 @@ receivers:
   - name: sre-native
     webhook_configs:
       - url: https://127.0.0.1:{webhook_port}/alerts
-        send_resolved: false
+        send_resolved: true
         http_config:
           follow_redirects: false
           authorization:
@@ -648,7 +664,46 @@ scrape_configs:
         proof["resolved-alerts.json"] = wait_json(prom_port, "/api/v1/alerts", lambda obj: not obj["data"]["alerts"])
         proof["alertmanager-resolved.json"] = wait_json(am_port, "/api/v2/alerts", lambda obj: not am_active(obj))
         assert statuses == [200, 503, 200]
-        assert len(list(spool.glob("delivery-*"))) == 1
+        # The actual Alertmanager process must deliver a resolved webhook,
+        # not merely disappear from its active-alert API.
+        def published_resolution():
+            entries = list(resolution_journal.iterdir())
+            if len(entries) == 1 and entries[0].name.startswith("resolution-"):
+                return entries[0]
+            return None
+
+        entry = wait_for("real Alertmanager resolved webhook journal", published_resolution)
+        assert len(list(spool.iterdir())) == 1
+        assert set(p.name for p in entry.iterdir()) == {"firing.json", "plan.json", "resolved.json", "receipt.json"}
+        assert (entry / "firing.json").read_bytes() == proof["alert.json"]
+        assert (entry / "plan.json").read_bytes() == proof["plan.json"]
+        resolved = json.loads((entry / "resolved.json").read_bytes())
+        assert resolved["receiver"] == "sre-native" and resolved["status"] == "resolved"
+        assert resolved["version"] == "4" and resolved["truncatedAlerts"] == 0
+        archive_root = os.environ.get("SRE_ALERT_RESOLUTION_PROOF_ROOT")
+        if archive_root:
+            exported = Path(archive_root) / api_mode / entry.name
+            exported.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copytree(entry, exported)
+            entry = exported
+        reviewed = json.loads(subprocess.run(
+            [sys.executable, str(SCRIPT.with_name("alert_resolution.py")),
+             "--firing", str(entry / "firing.json"), "--plan", str(entry / "plan.json"),
+             "--resolved", str(entry / "resolved.json"), "--native-cli", str(Path(NATIVE).resolve()), *TARGET],
+            check=True, capture_output=True, timeout=20).stdout)
+        assert reviewed["status"] == "RESOLUTION_NOTIFICATION_MATCHED"
+        assert reviewed["member_count"] == 1
+        stored = json.loads((entry / "receipt.json").read_bytes())
+        digests = [hashlib.sha256((entry / name).read_bytes()).hexdigest()
+                   for name in ("firing.json", "plan.json", "resolved.json")]
+        assert [reviewed[key] for key in ("firing_sha256", "plan_sha256", "resolved_sha256")] == digests
+        record_key = hashlib.sha256(("sre.alert-resolution-record/v1:" + ":".join(digests)).encode("ascii")).hexdigest()
+        assert entry.name == "resolution-" + record_key
+        assert stored == {**reviewed, "record_sha256": record_key}
+        assert all(stored[key] is False for key in ("source_authenticated", "root_cause_verified",
+                   "recovery_verified", "retry_authorized", "execution_authorized"))
+        assert json.loads((result / "receipt.json").read_bytes()) == receipt
+        print("PASS actual resolved webhook journal and offline native plan replay", record_key)
     if kube_lab:
         root = os.environ.get("SRE_ALERT_KUBE_PROOF_ROOT")
         out = Path(root) / api_mode if root else tmp_path / "proof"

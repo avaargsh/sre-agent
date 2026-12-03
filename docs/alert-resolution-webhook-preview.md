@@ -65,3 +65,18 @@ This is a bounded read of persistent history, not a transactional
 active-episode index, event ordering service, verified recovery or closure.
 The local tests exercise actual HTTP and journal writes with a planner
 double; actual resolved Alertmanager producer acceptance is still required.
+
+## Real producer acceptance gate
+
+The native producer matrix now enables automatic resolution on its isolated
+mTLS receiver and sets Alertmanager send_resolved to true. A real controlled
+scrape fault must fire the Prometheus rule and deliver a firing webhook.
+After restoring the scrape target, the test waits for the actual resolved
+webhook journal, checks original firing/plan bytes against the worker proof,
+replays the native firing plan and validates the exact journal receipt.
+The separate SRE_ALERT_RESOLUTION_PROOF_ROOT directory may retain the three
+scenario journals (fixture, scale-zero, readiness) for review; it contains
+no credentials. The existing producer proof format remains unchanged.
+The CI gate is not a claim of a completed hosted run, verified production
+recovery, or actual Kind workload behavior. Local resolution lookup also
+tests real pinned mTLS with a substituted planner.

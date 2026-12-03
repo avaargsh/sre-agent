@@ -73,6 +73,7 @@ jobs:
           SRE_ALERTMANAGER_BIN="$RUNNER_TEMP/sre-producers/alertmanager-0.28.1.linux-amd64/alertmanager" \
           SRE_PROMETHEUS_BIN="$RUNNER_TEMP/sre-producers/prometheus-3.5.0.linux-amd64/prometheus" \
           SRE_ALERT_REAL_PROOF="$RUNNER_TEMP/sre-real-producer-proof" \
+          SRE_ALERT_RESOLUTION_PROOF_ROOT="$RUNNER_TEMP/sre-resolution-proof" \
             python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and fixture' \
               | tee "$RUNNER_TEMP/sre-exact-go/alertmanager-producer.log"
           test -f "$RUNNER_TEMP/sre-real-producer-proof/manifest.json"
@@ -119,6 +120,7 @@ jobs:
           export SRE_ETCD_BIN="$RUNNER_TEMP/sre-kube-lab/etcd-v3.6.4-linux-amd64/etcd"
           export SRE_KUBECTL_BIN="$RUNNER_TEMP/sre-kube-lab/kubectl"
           export SRE_ALERT_KUBE_PROOF_ROOT="$RUNNER_TEMP/sre-kube-proof"
+          export SRE_ALERT_RESOLUTION_PROOF_ROOT="$RUNNER_TEMP/sre-resolution-proof"
           python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and not fixture' \
             | tee "$RUNNER_TEMP/sre-exact-go/kube-producer.log"
           for scenario in scale-zero readiness; do
@@ -131,6 +133,18 @@ jobs:
         with:
           name: sre-control-plane-producer-proof-${{ github.sha }}
           path: ${{ runner.temp }}/sre-kube-proof/
+          if-no-files-found: error
+      - name: Upload resolved producer journal (notification association, not recovery authority)
+        run: |
+          set -euo pipefail
+          for scenario in fixture scale-zero readiness; do
+            test -d "$RUNNER_TEMP/sre-resolution-proof/$scenario"
+            test "$(find "$RUNNER_TEMP/sre-resolution-proof/$scenario" -mindepth 2 -maxdepth 2 -name receipt.json -type f | wc -l)" -eq 1
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-resolution-producer-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-resolution-proof/
           if-no-files-found: error
       - name: Build and install smoke-test Linux amd64 readonly preview
         shell: bash

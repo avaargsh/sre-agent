@@ -1,9 +1,12 @@
 """Bounded automatic association against local firing history, not incident closure."""
 import copy
 import http.client
+import hashlib
 import json
 from pathlib import Path
 import sys
+import ssl
+import subprocess
 import threading
 
 import pytest
@@ -14,7 +17,29 @@ import alert_webhook
 sys.path.remove(str(DEMO))
 
 
-@pytest.mark.parametrize('mode', ['match', 'historical', 'missing', 'ambiguous', 'corrupt', 'bounded'])
+def tls_contexts(root):
+    def openssl(*args):
+        subprocess.run(['openssl', *args], cwd=root, check=True, capture_output=True, timeout=20)
+    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+            '-subj', '/CN=resolution-test-ca', '-keyout', 'ca.key', '-out', 'ca.pem',
+            '-addext', 'basicConstraints=critical,CA:TRUE',
+            '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
+    for name, extension in (('server', 'extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n'),
+                            ('client', 'extendedKeyUsage=clientAuth\n')):
+        openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=' + name,
+                '-keyout', name + '.key', '-out', name + '.csr')
+        (root / (name + '.ext')).write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n' + extension)
+        openssl('x509', '-req', '-in', name + '.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+                '-CAcreateserial', '-days', '1', '-extfile', name + '.ext', '-out', name + '.pem')
+        (root / (name + '.key')).chmod(0o600)
+    pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert((root / 'client.pem').read_text())).hexdigest()
+    policy = alert_webhook.tls_policy(root / 'server.pem', root / 'server.key', root / 'ca.pem', pin)
+    client = ssl.create_default_context(cafile=root / 'ca.pem')
+    client.load_cert_chain(root / 'client.pem', root / 'client.key')
+    return policy, client
+
+
+@pytest.mark.parametrize('mode', ['match', 'historical', 'missing', 'ambiguous', 'corrupt', 'bounded', 'mtls'])
 def test_lookup(tmp_path, monkeypatch, mode):
     monkeypatch.syspath_prepend(str(DEMO))
     spool, journal = tmp_path / 'spool', tmp_path / 'journal'
@@ -38,11 +63,14 @@ if args['--out'] == '-': print('canonical plan')
 else: pathlib.Path(args['--out']).write_bytes(b'canonical plan\\n')
 ''')
     native.chmod(0o700)
-    with alert_webhook.make_server(0, spool, native, 'token', *target.values(), resolution=(None, journal)) as server:
+    policy, client = tls_contexts(tmp_path) if mode == 'mtls' else (None, None)
+    with alert_webhook.make_server(0, spool, native, 'token', *target.values(),
+                                   resolution=(None, journal), policy=policy) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         def post(obj):
-            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=10)
+            conn = (http.client.HTTPSConnection('127.0.0.1', server.server_port, context=client, timeout=10)
+                    if client else http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=10))
             try:
                 conn.request('POST', '/alerts', json.dumps(obj).encode(), {'Authorization': 'Bearer token', 'Content-Type': 'application/json'})
                 response = conn.getresponse()
@@ -64,9 +92,11 @@ else: pathlib.Path(args['--out']).write_bytes(b'canonical plan\\n')
                 monkeypatch.setattr(alert_webhook, 'MAX_RESOLUTION_DELIVERIES', 1)
             before = {p.name: {f.name: f.read_bytes() for f in p.iterdir()} for p in spool.iterdir()}
             status, receipt = post(resolved)
-            if mode in ('match', 'historical'):
+            if mode in ('match', 'historical', 'mtls'):
                 assert status == 202
                 assert receipt['matched_delivery_sha256'] == firing['delivery_sha256']
+                assert receipt['transport_peer_authenticated'] is (mode == 'mtls')
+                assert receipt['source_authenticated'] is False
                 assert receipt['recovery_verified'] is receipt['execution_authorized'] is False
                 assert post(resolved)[0] == 200
                 (entry,) = journal.iterdir()
