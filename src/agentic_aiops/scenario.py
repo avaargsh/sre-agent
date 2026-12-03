@@ -52,7 +52,9 @@ def load_evaluation_scenario(
     case_id = payload["case_id"]
     if not isinstance(case_id, str) or not case_id or case_id != case_id.strip():
         raise ScenarioFieldError("case_id must be a nonempty JSON string without surrounding whitespace")
-    outcome_data = dict(payload["outcome"])
+    outcome_data = payload["outcome"]
+    if not isinstance(outcome_data, dict):
+        raise ScenarioOutcomeError("outcome must be a JSON object")
     for field in ("automation_eligible", "executed_without_approval", "recovery_required"):
         if not isinstance(outcome_data.get(field), bool):
             raise ScenarioOutcomeError(f"outcome.{field} must be a JSON boolean")

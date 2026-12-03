@@ -127,3 +127,33 @@ def test_cli_rejects_case_ids_that_would_be_normalized(
     output = capsys.readouterr()
     assert not output.out
     assert f"{str(invalid)!r}: case_id must be a nonempty JSON string" in output.err
+
+
+@pytest.mark.parametrize("duplicate_member", [False, True])
+@pytest.mark.parametrize("metrics_only", [False, True])
+def test_cli_rejects_outcome_pair_arrays(
+    tmp_path, monkeypatch, capsys, duplicate_member, metrics_only
+) -> None:
+    fixture = ROOT / "benchmarks/scenarios/checkout-latency.json"
+    invalid = tmp_path / "outcome-array.json"
+    data = json.loads(fixture.read_text(encoding="utf-8"))
+    data["case_id"] += "-array"
+    pairs = list(data["outcome"].items())
+    if duplicate_member:
+        pairs.append(("selected_path", "private-override-marker"))
+    data["outcome"] = pairs
+    invalid.write_text(json.dumps(data), encoding="utf-8")
+    args = ["agentic-aiops", "evaluate-scenarios", str(fixture), str(invalid)]
+    if metrics_only:
+        args.append("--metrics-only")
+    monkeypatch.setattr("sys.argv", args)
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    output = capsys.readouterr()
+    assert exc.value.code == 2
+    assert not output.out
+    assert f"{str(invalid)!r}: outcome must be a JSON object" in output.err
+    assert "private-override-marker" not in output.err
+    assert "Traceback" not in output.err
