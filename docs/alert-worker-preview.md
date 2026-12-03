@@ -445,8 +445,9 @@ check or live source attestation.
 
 The supplement does not establish Event freshness or occurrence times;
 all authority flags remain false and the original RCA candidate remains
-unverified. The new source entrypoint is not yet included in the existing
-readonly preview archive inventory. Focused tests substitute the parent
+unverified. The new source entrypoint is included in the schema v3
+readonly preview inventory; historical v2 archives remain unchanged.
+Focused tests substitute the parent
 replay and the native Event verifier, while exercising actual Event
 association and snapshot checks. Full native v4 + Event replay and real
 Kind acceptance remain outstanding.

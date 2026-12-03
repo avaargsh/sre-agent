@@ -5,7 +5,9 @@ fixtures, a Go CLI built with CGO disabled, a Python wheel without runtime
 dependencies, and a content inventory. Package schema v2 also includes the
 existing one-shot alert receiver, worker v4, local status, topology/rollout
 replay scripts and scoped RBAC examples. It contains no live credentials or
-raw production observations. Historical v1 archives remain verifiable. It is not a production release,
+raw production observations. Package schema v3 adds the Event supplement
+entrypoint; complete historical v1 and v2 archives remain verifiable.
+It is not a production release,
 permission boundary, source authentication, verified root cause or verified
 recovery. Only the read-only/offline workflow is accepted here. Do not run
 against a live cluster without separate authorization and scoped credentials.
@@ -52,7 +54,7 @@ recomputed observations and digest-linked unverified hypotheses, not a
 real Kubernetes fault or independent root-cause or recovery proof.
 
 
-## Installed alert investigation (preview package v2)
+## Installed alert investigation (preview packages v2 and v3)
 
 From the extracted package, use the same native and installed Python CLI
 without building from source:
@@ -75,7 +77,7 @@ readers are never auto-applied. The optional timeline uses the separate
 setup remains in the source repository. No automatic repairs, retries or production
 deployment are enabled.
 
-The v2 package's offline smoke checks all included operator entrypoints,
+The version-specific offline smoke checks seven v2 or eight v3 operator entrypoints,
 admits a synthetic alert with the actual native planner, verifies exact
 delivery reuse and observes a private PENDING result store without querying
 Kubernetes or Prometheus. It does **not** run a live worker investigation,
@@ -83,3 +85,15 @@ prove a fault or recovery, establish source identity, or release a claim.
 A separately obtained native control-plane/Kind proof must be evaluated
 against its own exact source revision and scope. Do not expose the local
 Python receiver as a production ingress.
+
+For schema v3, the extracted package additionally provides:
+
+```bash
+.venv/bin/python demo/go-observe/render_alert_event_report.py --help
+```
+
+Use the Worker v4 Event supplement directions in the worker guide with an
+independently pinned Event manifest and the reviewed local Worker result.
+The added smoke check checks entrypoint availability, not a live event
+capture, successful full parent replay, event freshness, or a causal verdict.
+The previous v2 archive is not changed by this source update.

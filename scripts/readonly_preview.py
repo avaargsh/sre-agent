@@ -34,7 +34,7 @@ FILES_V1 = {
 }
 # v2 preserves the original offline Endpoint demo and installs the existing
 # one-shot alert workflow; no cluster credentials or recorded raw live data.
-ALERT_ENTRYPOINTS = (
+ALERT_ENTRYPOINTS_V2 = (
     "alert_webhook.py", "alert_worker.py", "alert_status.py",
     "alert_resolution.py", "alert_resolution_journal.py", "verify_alert_rca.py",
     "render_alert_topology_report.py",
@@ -54,12 +54,14 @@ ALERT_DOCS = (
     "alert-resolution-preview.md", "alert-resolution-journal-preview.md",
     "alert-resolution-webhook-preview.md", "go-change-timeline.md",
 )
-FILES = {
+FILES_V2 = {
     **FILES_V1,
-    **{"demo/go-observe/" + name: 0o644 for name in (*ALERT_ENTRYPOINTS, *ALERT_MODULES, *ALERT_RBAC)},
+    **{"demo/go-observe/" + name: 0o644 for name in (*ALERT_ENTRYPOINTS_V2, *ALERT_MODULES, *ALERT_RBAC)},
     **{"docs/" + name: 0o644 for name in ALERT_DOCS},
     "demo/go-changes/reader-role.yaml": 0o644,
 }
+ALERT_ENTRYPOINTS = (*ALERT_ENTRYPOINTS_V2, "render_alert_event_report.py")
+FILES = {**FILES_V2, "demo/go-observe/render_alert_event_report.py": 0o644}
 MAX_ARCHIVE = 24 << 20
 MAX_EXPANDED = 32 << 20
 MAX_FILE = 16 << 20
@@ -103,9 +105,16 @@ def read_regular(path, limit):
 
 def inventory(files):
     if set(files) == set(FILES):
-        return FILES, "v2"
+        return FILES, "v3"
+    if set(files) == set(FILES_V2):
+        return FILES_V2, "v2"
     require(set(files) == set(FILES_V1), "unexpected preview inventory")
     return FILES_V1, "v1"
+
+
+def alert_entrypoints(version):
+    require(version in ("v2", "v3"), "unsupported alert smoke version")
+    return ALERT_ENTRYPOINTS_V2 if version == "v2" else ALERT_ENTRYPOINTS
 
 
 def manifest_for(commit, tree, files):
@@ -194,9 +203,10 @@ def run(args, cwd, *, env=None, timeout=180):
     return result.stdout
 
 
-def alert_smoke(root, work, python, native, env):
+def alert_smoke(root, work, python, native, env, version):
     scripts = root / "demo/go-observe"
-    for entrypoint in ALERT_ENTRYPOINTS:
+    entrypoints = alert_entrypoints(version)
+    for entrypoint in entrypoints:
         run([python, scripts / entrypoint, "--help"], work, env=env)
     # An actual native plan and packaged admission function, with a synthetic
     # alert and no HTTP listener, source collection, or cluster credentials.
@@ -229,7 +239,7 @@ print(json.dumps({'delivery_sha256': first['delivery_sha256'], 'admission': firs
             and all(status[k] is False for k in ("source_authenticated", "root_cause_verified",
                                                 "recovery_verified", "retry_authorized", "execution_authorized"))
             and not list(results.iterdir()), "packaged local status smoke rejected")
-    return {"entrypoints": list(ALERT_ENTRYPOINTS), "admission": admission["admission"],
+    return {"entrypoints": list(entrypoints), "admission": admission["admission"],
             "exact_replay": admission["exact_replay"], "local_status": status["status"],
             "source_collection": False, "execution_authorized": False}
 
@@ -271,8 +281,8 @@ def smoke(files):
         require(receipt.get("status") == "STRUCTURALLY_VALID", "native bundle smoke rejected")
         result = {"status": "PASS", "synthetic": True, "production_eligible": False,
                   "checks": cases, "native_bundle_status": receipt["status"]}
-        if version == "v2":
-            result["alert_worker_smoke"] = alert_smoke(root, work, python, native, env)
+        if version in ("v2", "v3"):
+            result["alert_worker_smoke"] = alert_smoke(root, work, python, native, env, version)
         return result
 
 

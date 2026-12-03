@@ -57,7 +57,7 @@ def test_archive_roundtrip_is_stable_and_denies_authority(files):
     assert raw == preview.make_archive(COMMIT, TREE, dict(reversed(list(files.items()))))
     manifest, recovered = verify(raw)
     assert recovered == files
-    assert manifest["schema_version"] == "sre.readonly-preview/v2"
+    assert manifest["schema_version"] == "sre.readonly-preview/v3"
     assert manifest["source_commit"] == COMMIT and manifest["source_tree"] == TREE
     assert manifest["platform"] == "linux-amd64"
     assert manifest["synthetic_demo"] is True
@@ -146,6 +146,7 @@ def test_historical_v1_package_remains_verifiable(files):
                                   "alert_change_timeline.py", "render_alert_topology_report.py",
                                   "sre-agent-ownership-rbac.yaml"])
 def test_v2_requires_complete_worker_inventory(files, name):
-    raw = archive_parts(files, skip="demo/go-observe/" + name)
+    old = {path: files[path] for path in preview.FILES_V2}
+    raw = archive_parts(old, skip="demo/go-observe/" + name)
     with pytest.raises(ValueError, match="inventory|manifest"):
         verify(raw)

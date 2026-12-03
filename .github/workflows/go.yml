@@ -220,6 +220,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install 'hatchling>=1.25'
+          python -m pytest -v tests/test_readonly_preview.py tests/test_readonly_preview_v3.py
           python scripts/readonly_preview.py build \
             --repo . --expected-sha "${{ github.sha }}" \
             --out "$RUNNER_TEMP/sre-readonly-preview" | tee "$RUNNER_TEMP/sre-exact-go/readonly-preview.log"
