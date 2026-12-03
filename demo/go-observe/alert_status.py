@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Read-only local delivery status; never an instruction to retry or release a claim."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from alert_webhook import private_dir, read_private, MAX_ALERT, MAX_PLAN
+from verify_alert_rca import unique, reject_constant, verify
+
+FLAGS = ('source_authenticated', 'root_cause_verified', 'recovery_verified', 'execution_authorized')
+LIMITS = {'alert.json': MAX_ALERT, 'plan.json': MAX_PLAN, 'evidence.json': 16 << 20,
+          'review.json': 16 << 20, 'rca.json': 16 << 20}
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('invalid local artifacts')
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def decode(raw):
+    value = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
+    require(type(value) is dict)
+    return value
+
+
+def present(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def inspect(delivery, results):
+    delivery, results = delivery.absolute(), results.absolute()
+    require(private_dir(delivery.parent) and private_dir(delivery) and private_dir(results))
+    require(not results.resolve().is_relative_to(delivery.parent.resolve())
+            and not delivery.parent.resolve().is_relative_to(results.resolve()))
+    require(set(p.name for p in delivery.iterdir()) == {'alert.json', 'plan.json'})
+    raw = read_private(delivery / 'alert.json', MAX_ALERT)
+    plan = read_private(delivery / 'plan.json', MAX_PLAN)
+    key = sha((sha(raw) + ':' + sha(plan)).encode('ascii'))
+    require(delivery.name == 'delivery-' + key)
+    claim, dest = results / ('.claim-' + key), results / delivery.name
+    claimed, published = present(claim), present(dest)
+    if claimed:
+        require(private_dir(claim))
+        # A claim can mean active, failed, or interrupted. Even a result next
+        # to it cannot establish that publication and cleanup finished.
+        state = 'HOLD'
+    elif published:
+        require(private_dir(dest) and set(p.name for p in dest.iterdir()) == {*LIMITS, 'receipt.json'})
+        files = {name: read_private(dest / name, limit) for name, limit in LIMITS.items()}
+        receipt_raw = read_private(dest / 'receipt.json', 4096)
+        receipt = decode(receipt_raw)
+        require(set(receipt) == {'schema_version', 'status', 'delivery_sha256', 'files', *FLAGS}
+                and receipt['schema_version'] == 'sre.alert-worker/v1' and receipt['status'] == 'REVIEWED'
+                and receipt['delivery_sha256'] == key and all(receipt[k] is False for k in FLAGS)
+                and receipt['files'] == {name: sha(content) for name, content in files.items()}
+                and files['alert.json'] == raw and files['plan.json'] == plan)
+        review = decode(files['review.json'])
+        require(review['raw_alert_sha256'] == sha(raw) and review['plan_file_sha256'] == sha(plan))
+        verify(decode(files['evidence.json']), review, decode(files['rca.json']))
+        require(all(read_private(dest / name, limit) == files[name] for name, limit in LIMITS.items())
+                and read_private(dest / 'receipt.json', 4096) == receipt_raw)
+        state = 'REVIEWED'
+    else:
+        state = 'PENDING'
+    # Observational snapshot only: a competing consumer can change it after
+    # this check. Do not use this output as a lock or retry decision.
+    require(present(claim) == claimed and present(dest) == published
+            and read_private(delivery / 'alert.json', MAX_ALERT) == raw
+            and read_private(delivery / 'plan.json', MAX_PLAN) == plan)
+    return state, key
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('delivery', 'results'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        state, key = inspect(args.delivery, args.results)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        state, key = 'UNKNOWN', None
+    print(json.dumps({'schema_version': 'sre.alert-local-status/v1', 'status': state,
+                      'delivery_sha256': key, 'retry_authorized': False,
+                      **{flag: False for flag in FLAGS}}, sort_keys=True))
+    return 3 if state == 'UNKNOWN' else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
