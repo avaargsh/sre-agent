@@ -216,6 +216,34 @@ authenticate a source, validate the reported endpoint count or timestamps,
 prove a root cause, or authorize execution. The four authority flags remain
 false. See [Go Endpoint observation](docs/go-endpoint-oracle.md).
 
+### Native replay → printable RCA
+
+For an operator-selected archive with an independently retained SHA-256 and
+Service baseline, use the new single-command path (install the Python wheel
+and build the existing Go CLI first):
+
+```bash
+go build -o /tmp/sre-agent ./cmd/sre-agent
+agentic-aiops replay-endpoint-rca /secure/path/service-endpoints-capture.json \
+  --native-cli /tmp/sre-agent --sha256 "$REVIEWED_CAPTURE_SHA256" \
+  --namespace demo --service checkout --uid demo-service \
+  --expected-target-port 8080 --expected-selector app=checkout
+```
+
+Use `--format json` for the same structured RCA plus the native replay receipt
+and its SHA-256, or `--topology-snapshot /secure/path/topology.json` for
+separately supplied, **unverified** topology context. Replace the example
+target and baseline with independently selected values; do not derive them
+from the untrusted archive. Use only an operator-trusted, absolute local Go
+binary. This is an offline command; it freezes the pinned archive and runs
+native source replay before producing any report. A pin, target, native
+replay or receipt mismatch returns exit 2/UNKNOWN with no report. The
+successful receipt recomputes the observation only: source authenticity,
+root cause, recovery and execution permission are still not established.
+The Go workflow also exercises an installed wheel plus the exact built
+native CLI against the two **synthetic** Endpoint fixtures; this is not a
+live Kind fault acceptance.
+
 For a structured RCA projection of the same archive, use:
 
 ```bash

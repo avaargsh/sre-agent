@@ -49,6 +49,20 @@ def main() -> None:
 
     endpoint.add_argument("--topology-snapshot", help="attach a separate local Service inventory to RCA JSON")
 
+    replay = subparsers.add_parser(
+        "replay-endpoint-rca", help="replay a pinned Endpoint capture with the native Go CLI, then render RCA"
+    )
+    replay.add_argument("path")
+    replay.add_argument("--native-cli", required=True, help="absolute path to a trusted local sre-agent binary")
+    replay.add_argument("--sha256", required=True, help="independent archive SHA-256")
+    replay.add_argument("--namespace", required=True)
+    replay.add_argument("--service", required=True)
+    replay.add_argument("--uid", required=True)
+    replay.add_argument("--expected-target-port", type=int, required=True)
+    replay.add_argument("--expected-selector", required=True)
+    replay.add_argument("--topology-snapshot", help="separate unverified Service inventory")
+    replay.add_argument("--format", choices=("json", "markdown"), default="markdown")
+
     demo = subparsers.add_parser("demo-endpoint", help="run a synthetic offline Endpoint RCA example")
     demo.add_argument("--case", choices=("scale-zero", "readiness"), default="scale-zero")
 
@@ -58,6 +72,24 @@ def main() -> None:
     fixture.add_argument("path")
 
     args = parser.parse_args()
+
+    if args.command == "replay-endpoint-rca":
+        import subprocess
+        from .endpoint_replay_report import replay_endpoint_rca, render_replayed_endpoint_markdown
+
+        try:
+            result = replay_endpoint_rca(
+                args.path, native_cli=args.native_cli, sha256=args.sha256,
+                namespace=args.namespace, service=args.service, uid=args.uid,
+                expected_target_port=args.expected_target_port, expected_selector=args.expected_selector,
+                topology_snapshot=args.topology_snapshot,
+            )
+            output = (render_replayed_endpoint_markdown(result) if args.format == "markdown"
+                      else json.dumps(result, indent=2, allow_nan=False) + "\n")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.TimeoutExpired):
+            replay.error("UNKNOWN: Endpoint replay or report rejected; no RCA emitted")
+        print(output, end="")
+        return
 
     if args.command == "render-endpoint-fixture":
         from .demo_endpoint import render_exported_fixture
