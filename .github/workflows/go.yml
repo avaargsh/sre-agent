@@ -29,6 +29,18 @@ jobs:
           python scripts/verify_exact_tree.py \
             --repo . --expected-sha "${{ github.sha }}" \
             --scope go --out-dir "${{ runner.temp }}/sre-exact-go"
+      - name: Install wheel and smoke native replay to printable RCA
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/endpoint-replay.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          python -m pip wheel --no-deps --wheel-dir "$work/dist" .
+          python -m venv "$work/venv"
+          "$work/venv/bin/python" -m pip install --no-deps --no-index "$work"/dist/*.whl
+          python scripts/verify_replay_endpoint_rca.py \
+            --cli "$work/venv/bin/agentic-aiops" \
+            --native-cli "$RUNNER_TEMP/sre-exact-go/sre-agent" | tee "$RUNNER_TEMP/sre-exact-go/endpoint-replay-rca.log"
       - name: Upload exact-commit Go proof
         if: always()
         uses: actions/upload-artifact@v4

@@ -273,3 +273,19 @@ pytest -q
 ---
 
 > **语言说明**：GitHub 会根据访问者的语言偏好自动展示对应语言的 README。中文用户默认看到本文件（`README.zh-CN.md`）；英文原文保留在 `README.md`。
+
+## 原生 Replay → 可打印 RCA
+
+安装 Python 包并构建 Go CLI 后，可以对独立固定 SHA-256 的归档执行一次性只读诊断：
+
+```bash
+agentic-aiops replay-endpoint-rca /secure/path/capture.json \
+  --native-cli /tmp/sre-agent --sha256 "$REVIEWED_CAPTURE_SHA256" \
+  --namespace demo --service checkout --uid demo-service \
+  --expected-target-port 8080 --expected-selector app=checkout
+```
+
+默认输出 Markdown；`--format json` 输出带原生回执和摘要的结构化证据。
+可选 `--topology-snapshot` 只提供未独立验证的拓扑上下文。
+目标、基线、摘要与 Go 二进制必须由操作者独立选择；验证失败不输出 RCA。
+原生重放成功不等于真实根因、恢复、来源认证或执行授权。

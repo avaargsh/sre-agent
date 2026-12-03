@@ -24,7 +24,7 @@ permissions:
 jobs:
   endpoint-evidence:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: Confirm exact event commit before live proof
@@ -40,7 +40,7 @@ jobs:
       - uses: helm/kind-action@v1.12.0
         with:
           cluster_name: golden-endpoint
-      - name: Run real EndpointSlice no-ready and healthy-control incidents
+      - name: Run real EndpointSlice healthy-control, scale-zero and readiness incidents
         run: bash demo/go-endpoint/run-kind.sh
       - name: Preserve original fault and recovery evidence
         if: always()
@@ -74,3 +74,4 @@ jobs:
           set -euo pipefail
           test -f "$RUNNER_TEMP/endpoint-proof/incident-manifest.json"
           python3 demo/go-endpoint/incident_manifest.py verify "$RUNNER_TEMP/endpoint-proof"
+          python3 demo/go-endpoint/readiness_witness.py verify "$RUNNER_TEMP/endpoint-proof/readiness"
