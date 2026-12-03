@@ -119,6 +119,54 @@ class KubeLab:
         self.status(2)
         self.prove_rbac()
 
+    def attach_ownership(self, repo):
+        """Only for readiness fixture: build operator-authored owner chain."""
+        base = f"/apis/apps/v1/namespaces/{NS}/replicasets"
+        dep = json.loads(self.admin_request("GET", DEPLOY))
+        owner = {"apiVersion": "apps/v1", "kind": "Deployment", "name": dep["metadata"]["name"],
+                 "uid": dep["metadata"]["uid"], "controller": True}
+        rs = json.loads(self.admin_request("POST", base, {
+            "apiVersion": "apps/v1", "kind": "ReplicaSet",
+            "metadata": {"name": "checkout-fixture-rs", "ownerReferences": [owner]},
+            "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "checkout-api"}},
+                     "template": {"metadata": {"labels": {"app": "checkout-api"}},
+                                  "spec": {"containers": [{"name": "checkout", "image": "invalid.local/never-run"}]}}}
+        }))
+        rs_path = base + "/" + rs["metadata"]["name"]
+        ref = {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": rs["metadata"]["name"],
+               "uid": rs["metadata"]["uid"], "controller": True}
+        for i in range(2):
+            self.admin_request("PATCH", PODS + f"/checkout-fixture-{i}",
+                               {"metadata": {"ownerReferences": [ref]}}, patch=True)
+        pod_path = PODS + "/checkout-fixture-0"
+        checks = [("base_pod_get", "GET", pod_path, None, 403),
+                  ("base_replicaset_get", "GET", rs_path, None, 403)]
+        codes = {}
+        def check(rows):
+            for name, method, path, obj, expected in rows:
+                code, _ = self.request(method, path, token=self.reader, obj=obj, patch=method == "PATCH")
+                assert code == expected, (name, code)
+                codes[name] = code
+        check(checks)
+        self.kube("apply", "-f", str(repo / "demo/go-observe/sre-agent-ownership-rbac.yaml"))
+        check([("pod_get", "GET", pod_path, None, 200),
+               ("replicaset_get", "GET", rs_path, None, 200),
+               ("pod_patch", "PATCH", pod_path, {"metadata": {"labels": {"tamper": "yes"}}}, 403),
+               ("replicaset_patch", "PATCH", rs_path, {"spec": {"replicas": 0}}, 403),
+               ("replicaset_list", "GET", base, None, 403),
+               ("cross_namespace", "GET", "/api/v1/namespaces/default/pods/checkout-fixture-0", None, 403),
+               ("secrets", "GET", f"/api/v1/namespaces/{NS}/secrets", None, 403)])
+        self.ownership_rbac = json.dumps(codes, sort_keys=True).encode()
+
+    def ownership_snapshots(self, report):
+        files = {"deployment.json": self.admin_request("GET", DEPLOY), "rbac.json": self.ownership_rbac}
+        for i, chain in enumerate(report["chains"]):
+            name = chain["pod"]["name"]
+            rs = chain["replica_set"]["name"]
+            files[f"pod-{i}.json"] = self.admin_request("GET", PODS + "/" + name)
+            files[f"replicaset-{i}.json"] = self.admin_request("GET", f"/apis/apps/v1/namespaces/{NS}/replicasets/" + rs)
+        return files
+
     def prove_rbac(self):
         checks = {
             "read_deployment": (self.reader, "GET", DEPLOY, None, 200),

@@ -124,3 +124,59 @@ This verifier makes no network requests. The control-plane producer
 acceptance compares the second-round projection against separate admin
 fixture snapshots. It is not production source attestation or actual
 workload fault/recovery verification.
+
+### Optional third-round ownership observation (CLI preview)
+
+A selector match does not establish workload ownership. After an opt-in
+`--readiness-followup` worker v3 result, an operator can request the exact
+Deployment → ReplicaSet → Pod controller chains for every recorded Pod
+(up to eight). The default reader is unchanged; the operator must deliberately
+apply the additional namespace-scoped `demo/go-observe/sre-agent-ownership-rbac.yaml`
+Role/RoleBinding alongside the base reader. It grants only `get` Pods and
+ReplicaSets, not list ReplicaSets, write operations, secrets, or cross-namespace
+access. Kubernetes RBAC does not restrict Pod GETs by labels in this example;
+use a dedicated namespace or narrower operator-managed rules.
+
+With the frozen worker result directory in `RESULT` and approved source
+profile `KUBE_API`, `CA_FILE`, `TOKEN_FILE`, `QUERY` (use the same reviewed
+cluster/namespace/deployment as the original plan):
+
+```bash
+sre-agent followup-alert-ownership \
+  --alert-file "$RESULT/alert.json" --plan "$RESULT/plan.json" \
+  --bundle "$RESULT/evidence.json" --followup "$RESULT/readiness-followup.json" \
+  --cluster lab-a --namespace golden-demo --deployment checkout-api \
+  --expected-query "$QUERY" --kube-api "$KUBE_API" \
+  --ca-file "$CA_FILE" --kube-token-file "$TOKEN_FILE" > ownership.json
+
+sre-agent verify-alert-ownership-followup \
+  --alert-file "$RESULT/alert.json" --plan "$RESULT/plan.json" \
+  --bundle "$RESULT/evidence.json" --followup "$RESULT/readiness-followup.json" \
+  --cluster lab-a --namespace golden-demo --deployment checkout-api \
+  --expected-query "$QUERY" --ownership ownership.json
+```
+
+Do not put this extra file inside the worker's immutable result directory.
+This is an explicit operator CLI step; it does not change v3 worker receipts,
+local status, the original RCA hypotheses, or trigger any repair. Start before
+the original two-minute observation window expires; the entire request has a
+15-second default deadline (maximum 30 seconds). Each chain uses a pinned Pod
+GET to discover exactly one ReplicaSet controller, then stable Deployment,
+ReplicaSet and Pod reads and reverse confirmations. At most 56 GETs; all
+chains must verify with unchanged Deployment/Pod resource versions and
+consistent shared ReplicaSet source identities/digests. Any missing owner,
+replacement, change, unsafe name, denied read, expiry, or incomplete chain
+returns UNKNOWN and no JSON result. The offline command verifies canonical
+JSON, parent evidence and readiness hash, exact identities and controller
+edges; source digest authenticity still requires independent source evidence.
+No raw Pod config or condition message is exported. The observations are not
+an atomic API snapshot, a kubelet probe verdict, or evidence of causality.
+
+The native control-plane lab attaches explicit fixture ownerReferences before
+firing the Prometheus alert; it verifies read/write RBAC and corroborates
+the redacted chain/digests using separate lab-admin GET snapshots.
+`verify_alert_ownership_proof.py --parent <readiness-producer-proof> --proof
+<ownership-proof> --native-cli <exact-built-cli> --expected-sha <sha>`
+independently replays both artifacts. Neither this lab nor the receipt can
+establish workload data-plane behavior (no kubelet/controller manager),
+source authenticity, verified cause/recovery, or permission to execute.

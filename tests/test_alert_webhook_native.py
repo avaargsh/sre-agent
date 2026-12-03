@@ -580,6 +580,8 @@ scrape_configs:
         assert not list(spool.iterdir())
 
         if kube_lab:
+            if api_mode == "readiness":
+                kube_lab.attach_ownership(SCRIPT.parents[2])
             kube_lab.fault(api_mode)
         failed.set()
         statuses.append(http_get(target_port, "/metrics")[0])
@@ -641,6 +643,16 @@ scrape_configs:
                 assert followup["status"] == "OBSERVED" and followup["parent_evidence_id"] == kube_id
                 assert len(followup["pods"]) == 2 and all(p["ready_condition"] == "False" for p in followup["pods"])
                 assert followup["root_cause_verified"] is followup["execution_authorized"] is False
+                own_scope = ["--alert-file", result / "alert.json", "--plan", result / "plan.json",
+                             "--bundle", result / "evidence.json", "--followup", result / "readiness-followup.json",
+                             "--expected-query", query, *TARGET]
+                ownership = native("followup-alert-ownership", *own_scope, "--kube-api", kube_lab.url,
+                                   "--ca-file", kube_lab.ca, "--kube-token-file", kube_lab.reader_file)
+                observed_ownership = json.loads(ownership)
+                assert observed_ownership["status"] == "LINKED" and len(observed_ownership["chains"]) == 2
+                assert len({c["replica_set"]["uid"] for c in observed_ownership["chains"]}) == 1
+                ownership_files = {"ownership.json": ownership, **kube_lab.ownership_snapshots(observed_ownership)}
+
         else:
             assert hypotheses == []
         assert report["independently_verified"] is report["execution_authorized"] is False
@@ -716,6 +728,40 @@ scrape_configs:
     good = subprocess.run([*verifier, "--proof", str(out)], check=True, capture_output=True, timeout=20)
     check = json.loads(good.stdout)
     assert check["status"] == "STRUCTURALLY_LINKED" and check["production_eligible"] is False
+    if api_mode == "readiness":
+        # Separate, operator-invoked follow-up; preserve the existing worker v3
+        # inventory and historical producer verifier contract.
+        own_path = Path(os.environ.get("SRE_ALERT_OWNERSHIP_PROOF", str(tmp_path / "ownership-proof")))
+        own_path.mkdir(mode=0o700)
+        for name, raw in ownership_files.items():
+            (own_path / name).write_bytes(raw)
+        own_manifest = {"schema_version": "sre.alert-ownership-lab/v1", "status": "PASS",
+                        "git_sha": expected, "parent_manifest_sha256": file_hash(out / "manifest.json"),
+                        "synthetic_workload_fixture": True,
+                        "files": {name: file_hash(own_path / name) for name in ownership_files},
+                        **{k: False for k in ("source_authenticated", "root_cause_verified",
+                                               "recovery_verified", "execution_authorized")}}
+        (own_path / "manifest.json").write_text(json.dumps(own_manifest, sort_keys=True) + "\n")
+        own_verifier = [sys.executable, str(SCRIPT.with_name("verify_alert_ownership_proof.py")),
+                        "--parent", str(out), "--native-cli", str(Path(NATIVE).resolve()), "--expected-sha", expected]
+        accepted = subprocess.run([*own_verifier, "--proof", str(own_path)], check=True, capture_output=True, timeout=30)
+        assert json.loads(accepted.stdout)["chains"] == 2
+        for mode in ("wrong-edge", "repinned-source-digest"):
+            broken = tmp_path / mode
+            shutil.copytree(own_path, broken)
+            claim = json.loads((broken / "ownership.json").read_bytes())
+            if mode == "wrong-edge":
+                claim["chains"][0]["pod_controller"]["uid"] = "replacement"
+            else:
+                # Structurally valid but false source hash: native projection
+                # alone cannot establish this, separate admin snapshot must.
+                claim["chains"][0]["pod"]["sha256"] = "0" * 64
+            (broken / "ownership.json").write_text(json.dumps(claim, separators=(",", ":")) + "\n")
+            manifest = json.loads((broken / "manifest.json").read_bytes())
+            manifest["files"]["ownership.json"] = file_hash(broken / "ownership.json")
+            (broken / "manifest.json").write_text(json.dumps(manifest))
+            assert subprocess.run([*own_verifier, "--proof", str(broken)], capture_output=True, timeout=30).returncode == 3
+
     # Fresh independent verifier subprocess rejects both a byte mutation and
     # a self-rehashed but contradictory recovery observation.
     # API timestamps may spell the same value with different trailing zeros.
