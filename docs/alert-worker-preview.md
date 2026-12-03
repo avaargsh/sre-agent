@@ -411,3 +411,42 @@ cause and recovery remain unverified. The helper is not yet wired into
 the integrated worker v4 report contract or a live collector acceptance
 gate. It must not modify an existing topology-report.json or worker receipt.
 Local tests use synthetic input and a native verifier double.
+
+## Separate Worker v4 Event supplement
+
+The source-tree command `render_alert_event_report.py` now composes the
+existing integrated Worker v4 offline verifier and the Event evidence
+primitive. It never rewrites the stored topology report, RCA or receipt.
+Use the same independently selected scope and Service profile as the
+v4 replay, plus the separately retained Event directory, pin manifest
+and its independently approved SHA-256:
+
+```bash
+python demo/go-observe/render_alert_event_report.py \
+  --worker-result "$RESULT" --native-cli /secure/sre-agent \
+  --cluster lab-a --namespace golden-demo --deployment checkout-api \
+  --expected-query "$QUERY" --service checkout-api --service-uid "$SERVICE_UID" \
+  --expected-target-port 8080 --expected-selector app=checkout-api \
+  --event-dir /secure/events --event-pins /secure/event-pins.json \
+  --event-pins-sha256 "$APPROVED_EVENT_PINS_SHA256"
+```
+
+A private frozen copy of the full v4 result must pass the existing native
+offline replay and reproduce the stored topology-report/v3 bytes exactly.
+Event inputs are then reviewed against the Pod inventory derived from that
+report. Before emitting `sre.alert-event-supplement/v1`, recheck the original
+worker inventory, every worker file, the event inventory, pin manifest and
+raw/projected event digests. The separate supplement binds the worker
+receipt/report digests and embeds their existing topology projection plus
+redacted event facts. It returns UNKNOWN (exit 3, no success JSON) on
+incompatible parent, mismatch or drift. No original bytes are changed by
+the command. This is a local snapshot, not a transaction, claim/status
+check or live source attestation.
+
+The supplement does not establish Event freshness or occurrence times;
+all authority flags remain false and the original RCA candidate remains
+unverified. The new source entrypoint is not yet included in the existing
+readonly preview archive inventory. Focused tests substitute the parent
+replay and the native Event verifier, while exercising actual Event
+association and snapshot checks. Full native v4 + Event replay and real
+Kind acceptance remain outstanding.
