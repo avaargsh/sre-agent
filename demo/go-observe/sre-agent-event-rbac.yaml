@@ -1,0 +1,32 @@
+# Separate opt-in Event source identity. No other resource reads or writes.
+# Kubernetes Event LIST is namespace-wide; the UID selector is not RBAC.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sre-agent-event-reader
+  namespace: golden-demo
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sre-agent-event-reader
+  namespace: golden-demo
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sre-agent-event-reader
+  namespace: golden-demo
+subjects:
+  - kind: ServiceAccount
+    name: sre-agent-event-reader
+    namespace: golden-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sre-agent-event-reader

@@ -407,9 +407,8 @@ An empty EventList is not a health verdict. Reason labels such as Unhealthy,
 BackOff and FailedScheduling are not automatically causal classifications.
 The existing native report has no event timestamp projection; freshness,
 incident-window ordering, occurrence counts, source authentication, root
-cause and recovery remain unverified. The helper is not yet wired into
-the integrated worker v4 report contract or a live collector acceptance
-gate. It must not modify an existing topology-report.json or worker receipt.
+cause and recovery remain unverified. The helper deliberately remains separate from
+the integrated worker v4 report contract. It must not modify an existing topology-report.json or worker receipt.
 Local tests use synthetic input and a native verifier double.
 
 ## Separate Worker v4 Event supplement
@@ -445,25 +444,45 @@ check or live source attestation.
 
 The supplement does not establish Event freshness or occurrence times;
 all authority flags remain false and the original RCA candidate remains
-unverified. The new source entrypoint is included in the schema v3
-readonly preview inventory; historical v2 archives remain unchanged.
-Focused tests substitute the parent
-replay and the native Event verifier, while exercising actual Event
-association and snapshot checks. Full native v4 + Event replay and real
-Kind acceptance remain outstanding.
+unverified. The separate Event entrypoint is included in readonly preview package schema
+v3 and v4; the v4 package adds the separate Event-only RBAC. Older packages remain verifiable. Focused supplement tests support the native Event verifier via SRE_ALERT_WEBHOOK_CLI, while their parent replay remains a double.
 
-## Native Event supplement acceptance
+### Independent HTTPS Event capture
 
-The native control-plane readiness test now composes the actual v4
-result with two synthetic EventLists (one Warning, one empty list),
-pinned to the native-reviewed Pod identities. It produces projections
-using the built Go replay-events command and invokes the existing
-native parent and Event verifiers. A forged Reason with unchanged
-pinned raw bytes must be rejected. Restoring the report must reproduce
-the supplement without changing worker files. CI exports a separate
-synthetic proof and replays it against the exported v4 result before
-upload. The lab pin is generated from synthetic input, not an
-independent live source attestation. No live capture-events,
-kubelet-generated events, freshness, or causal recovery oracle is
-claimed. Focused supplement tests also support native Event verification
-via SRE_ALERT_WEBHOOK_CLI; their parent replay remains a double.
+The optional `demo/go-observe/sre-agent-event-rbac.yaml` creates a separate
+ServiceAccount that can only list core/v1 Events in golden-demo. It does not
+grant the worker account additional access. Kubernetes Event LIST permission
+is namespace-wide; the UID selector is not an authorization boundary.
+Apply only in an authorized test namespace, and retain credentials privately.
+Use the Pod names and UIDs in the verified v4 topology report (in report
+order), not names from alert text:
+
+```bash
+umask 077
+# For each approved Pod, use the verified v4 inventory:
+sre-agent capture-events --namespace golden-demo --pod "$POD_NAME" --uid "$POD_UID" \
+  --kube-api "$HTTPS_KUBE_API" --ca-file /secure/ca.pem \
+  --kube-token-file /secure/event-reader.token > /secure/events/pod-0.raw.json
+# The operator must independently approve the raw digest. For the native
+# lab, a separate admin reads the same exact EventList resourceVersion.
+sre-agent replay-events --namespace golden-demo --pod "$POD_NAME" --uid "$POD_UID" \
+  --sha256 "$APPROVED_RAW_SHA256" < /secure/events/pod-0.raw.json \
+  > /secure/events/pod-0.report.json
+```
+
+Repeat for every bound Pod, prepare and independently retain the pin manifest
+described above, and use the offline supplement command. Direct HTTPS reads
+reuse the same bounded CA/token transport as alert investigation. The prior
+loopback-proxy command remains compatible.
+
+The opt-in native control-plane readiness test uses actual HTTPS API server,
+etcd, separate Event RBAC and real Alertmanager/Prometheus. It creates one
+operator-authored warning for an observed Pod and an unrelated Deployment
+Event, verifies one warning and one empty selected EventList, independently
+reads the exact list versions under admin authorization, and compares raw
+bytes. Worker Event access and Event-reader writes, other namespace reads,
+Pod/Deployment/Secret access are denied. The independent supplement is
+replayed offline from exported artifacts and must match byte-for-byte. This
+is a Kubernetes API/authorization/association experiment, not a real kubelet
+event, real workload fault, freshness witness or recovery proof. Kind
+data-plane acceptance remains outstanding.

@@ -61,7 +61,9 @@ FILES_V2 = {
     "demo/go-changes/reader-role.yaml": 0o644,
 }
 ALERT_ENTRYPOINTS = (*ALERT_ENTRYPOINTS_V2, "render_alert_event_report.py")
-FILES = {**FILES_V2, "demo/go-observe/render_alert_event_report.py": 0o644}
+FILES_V3 = {**FILES_V2, "demo/go-observe/render_alert_event_report.py": 0o644}
+# v4 includes the separately scoped Event reader; historical v3 inventory is immutable.
+FILES = {**FILES_V3, "demo/go-observe/sre-agent-event-rbac.yaml": 0o644}
 MAX_ARCHIVE = 24 << 20
 MAX_EXPANDED = 32 << 20
 MAX_FILE = 16 << 20
@@ -105,7 +107,9 @@ def read_regular(path, limit):
 
 def inventory(files):
     if set(files) == set(FILES):
-        return FILES, "v3"
+        return FILES, "v4"
+    if set(files) == set(FILES_V3):
+        return FILES_V3, "v3"
     if set(files) == set(FILES_V2):
         return FILES_V2, "v2"
     require(set(files) == set(FILES_V1), "unexpected preview inventory")
@@ -113,7 +117,7 @@ def inventory(files):
 
 
 def alert_entrypoints(version):
-    require(version in ("v2", "v3"), "unsupported alert smoke version")
+    require(version in ("v2", "v3", "v4"), "unsupported alert smoke version")
     return ALERT_ENTRYPOINTS_V2 if version == "v2" else ALERT_ENTRYPOINTS
 
 
@@ -193,9 +197,9 @@ def clean_env():
     return env
 
 
-def run(args, cwd, *, env=None, timeout=180):
+def run(args, cwd, *, env=None, timeout=180, input=None):
     result = subprocess.run([str(x) for x in args], cwd=cwd, env=env,
-                            capture_output=True, timeout=timeout)
+                            capture_output=True, timeout=timeout, input=input)
     if result.returncode != 0:
         # Build/test output may contain local paths; avoid forwarding arbitrary
         # stdout from untrusted archive content.
@@ -244,6 +248,30 @@ print(json.dumps({'delivery_sha256': first['delivery_sha256'], 'admission': firs
             "source_collection": False, "execution_authorized": False}
 
 
+def event_smoke(native, work, env):
+    # A real replay/verification of a synthetic pinned EventList. No capture,
+    # network source or claims of a live Pod.
+    raw = canonical({"apiVersion": "v1", "kind": "EventList",
+                     "metadata": {"resourceVersion": "123"},
+                     "items": [{"metadata": {"uid": "preview-event", "namespace": "golden-demo"},
+                                "involvedObject": {"apiVersion": "v1", "kind": "Pod", "namespace": "golden-demo",
+                                                   "name": "preview-pod", "uid": "preview-pod-uid"},
+                                "type": "Warning", "reason": "Unhealthy", "message": "synthetic private message"}]})
+    scope = ["--namespace", "golden-demo", "--pod", "preview-pod", "--uid", "preview-pod-uid",
+             "--sha256", sha256(raw)]
+    report = run([native, "replay-events", *scope], work, env=env, input=raw)
+    body = json.loads(report)
+    require(body["events"] == [{"uid": "preview-event", "type": "Warning", "reason": "Unhealthy"}]
+            and body["source_authenticated"] is False and body["raw_sha256"] == sha256(raw)
+            and b"synthetic private message" not in report, "packaged Event projection mismatch")
+    frozen = work / "event-report.json"
+    frozen.write_bytes(report)
+    verified = run([native, "verify-events-report", *scope, "--report", frozen], work, env=env, input=raw)
+    require(verified == b"STRUCTURALLY_LINKED\n", "packaged Event replay rejected")
+    return {"status": "STRUCTURALLY_LINKED", "synthetic": True, "source_collection": False,
+            "source_authenticated": False, "warning_count": 1}
+
+
 def smoke(files):
     modes, version = inventory(files)
     require(platform.system() == "Linux" and platform.machine() == "x86_64",
@@ -281,8 +309,10 @@ def smoke(files):
         require(receipt.get("status") == "STRUCTURALLY_VALID", "native bundle smoke rejected")
         result = {"status": "PASS", "synthetic": True, "production_eligible": False,
                   "checks": cases, "native_bundle_status": receipt["status"]}
-        if version in ("v2", "v3"):
+        if version in ("v2", "v3", "v4"):
             result["alert_worker_smoke"] = alert_smoke(root, work, python, native, env, version)
+        if version == "v4":
+            result["event_smoke"] = event_smoke(native, work, env)
         return result
 
 

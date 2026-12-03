@@ -419,6 +419,95 @@ def file_hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verify_event_supplement(lab, result, topology, query, selection, work):
+    """Real TLS EventList API; operator-authored objects, not kubelet events."""
+    work.mkdir(mode=0o700)
+    events, admin = work / "events", work / "admin"
+    events.mkdir(mode=0o700)
+    admin.mkdir(mode=0o700)
+    before = {p.name: file_hash(p) for p in result.iterdir()}
+    pins = {"schema_version": "sre.alert-event-pins/v1", "namespace": "golden-demo",
+            "incident_id": topology["incident_id"], "delivery_sha256": topology["delivery_sha256"],
+            "parent_bundle_sha256": topology["parent_bundle_sha256"], "pods": []}
+    for i, row in enumerate(topology["pods"]):
+        name, uid = row["pod_name"], row["pod_uid"]
+        scope = ["--namespace", "golden-demo", "--pod", name, "--uid", uid]
+        profile = ["--kube-api", lab.url, "--ca-file", lab.ca]
+        # Worker token must remain unable to obtain any EventList bytes.
+        denied = subprocess.run([NATIVE, "capture-events", *scope, *map(str, profile),
+                                 "--kube-token-file", str(lab.reader_file)], capture_output=True, timeout=15)
+        assert denied.returncode == 3 and not denied.stdout
+        raw = native("capture-events", *scope, *profile, "--kube-token-file", lab.event_reader_file)
+        rv = json.loads(raw)["metadata"]["resourceVersion"]
+        independent = lab.event_snapshot(uid, rv)
+        assert raw == independent
+        digest = hashlib.sha256(independent).hexdigest()
+        report = subprocess.check_output([NATIVE, "replay-events", *scope, "--sha256", digest], input=raw, timeout=15)
+        projected = json.loads(report)
+        expected = [{"uid": lab.event_uid, "type": "Warning", "reason": "Unhealthy"}] if uid == lab.event_pod_uid else []
+        assert projected["events"] == expected and projected["source_authenticated"] is False
+        assert b"operator-authored private lab event" not in report
+        pins["pods"].append({"uid": uid, "name": name, "raw_sha256": digest})
+        for path, data in ((events / f"pod-{i}.raw.json", raw),
+                           (events / f"pod-{i}.report.json", report),
+                           (admin / f"pod-{i}.raw.json", independent)):
+            path.write_bytes(data)
+            path.chmod(0o600)
+    (admin / "rbac.json").write_bytes(lab.event_rbac)
+    pinfile = work / "pins.json"
+    pinfile.write_text(json.dumps(pins, sort_keys=True) + "\n")
+    pinfile.chmod(0o600)
+    digest = file_hash(pinfile)
+    (work / "pins.sha256").write_text(digest + "\n")
+    command = [sys.executable, str(SCRIPT.with_name("render_alert_event_report.py")),
+               "--worker-result", str(result), "--native-cli", str(Path(NATIVE).resolve()),
+               "--expected-query", query, *selection, *TARGET,
+               "--event-dir", str(events), "--event-pins", str(pinfile), "--event-pins-sha256", digest]
+    rendered = subprocess.check_output(command, timeout=35)
+    supplement = json.loads(rendered)
+    assert supplement["status"] == "STRUCTURALLY_LINKED"
+    assert supplement["topology_report"] == topology
+    assert supplement["worker_receipt_sha256"] == before["receipt.json"]
+    assert supplement["topology_report_sha256"] == before["topology-report.json"]
+    assert supplement["event_evidence"]["warning_event_count"] == 1
+    assert sorted(p["event_count"] for p in supplement["event_evidence"]["pods"]) == [0, 1]
+    assert all(supplement[key] is False for key in ("event_freshness_verified", "source_authenticated",
+               "root_cause_verified", "recovery_verified", "execution_authorized", "independently_verified"))
+    assert b"operator-authored private lab event" not in rendered
+    (work / "supplement.json").write_bytes(rendered)
+    bad_pin = command[:-1] + ["0" * 64]
+    denied = subprocess.run(bad_pin, capture_output=True, timeout=35)
+    assert denied.returncode == 3 and not denied.stdout
+    # A coordinated update to a pin is not a trust anchor. Even when a new
+    # pin is supplied, the parent Pod UID/name binding must still reject it.
+    bad = dict(pins)
+    bad["pods"] = [dict(p) for p in pins["pods"]]
+    bad["pods"][0]["uid"] = "00000000-0000-0000-0000-000000000000"
+    bad_path = work / "wrong-pod-pins.json"
+    bad_path.write_text(json.dumps(bad, sort_keys=True) + "\n")
+    bad_path.chmod(0o600)
+    bad = command[:-3] + [str(bad_path), "--event-pins-sha256", file_hash(bad_path)]
+    denied = subprocess.run(bad, capture_output=True, timeout=35)
+    assert denied.returncode == 3 and not denied.stdout
+    bad_path.unlink()
+    # Keep the native forged Reason control from the earlier synthetic
+    # integration test, but use the actual API-captured raw event bytes.
+    warning_index = next(i for i, pod in enumerate(pins["pods"]) if pod["uid"] == lab.event_pod_uid)
+    claimed = events / f"pod-{warning_index}.report.json"
+    original = claimed.read_bytes()
+    forged = json.loads(original)
+    forged["events"][0]["reason"] = "BackOff"
+    claimed.write_text(json.dumps(forged))
+    try:
+        rejected = subprocess.run(command, capture_output=True, timeout=35)
+        assert rejected.returncode == 3 and not rejected.stdout
+    finally:
+        claimed.write_bytes(original)
+    assert subprocess.check_output(command, timeout=35) == rendered
+    assert before == {p.name: file_hash(p) for p in result.iterdir()}
+    return work
+
+
 def write_producer_proof(path, files, *, delivery_sha, http_statuses, api_mode):
     """Publish only after complete live producer, fault, RCA and recovery checks."""
     path = Path(path)
@@ -588,6 +677,8 @@ scrape_configs:
                 kube_lab.attach_ownership(SCRIPT.parents[2])
                 kube_lab.attach_service_topology(SCRIPT.parents[2])
             kube_lab.fault(api_mode)
+            if api_mode == "readiness":
+                kube_lab.attach_event_reader(SCRIPT.parents[2])
         failed.set()
         statuses.append(http_get(target_port, "/metrics")[0])
         proof["fault-query.json"] = wait_json(prom_port, query_path, up_is(0))
@@ -747,67 +838,6 @@ scrape_configs:
                 assert joined["candidate"]["supplied_status"] == "unverified"
                 assert all(joined[key] is False for key in ("source_authenticated", "root_cause_verified",
                            "recovery_verified", "execution_authorized", "independently_verified"))
-                # Synthetic EventLists pinned to actual reviewed Pod identities,
-                # not live kubelet-generated events or an independent fault oracle.
-                event_proof = tmp_path / "event-supplement"
-                event_dir = event_proof / "events"
-                event_proof.mkdir(mode=0o700)
-                event_dir.mkdir(mode=0o700)
-                pins = {"schema_version": "sre.alert-event-pins/v1", "namespace": "golden-demo",
-                        "incident_id": joined["incident_id"], "delivery_sha256": joined["delivery_sha256"],
-                        "parent_bundle_sha256": joined["parent_bundle_sha256"], "pods": []}
-                for i, pod in enumerate(joined["pods"]):
-                    name, uid = pod["pod_name"], pod["pod_uid"]
-                    items = [{"metadata": {"uid": "synthetic-event-0", "namespace": "golden-demo"},
-                              "involvedObject": {"apiVersion": "v1", "kind": "Pod", "namespace": "golden-demo",
-                                                 "name": name, "uid": uid},
-                              "type": "Warning", "reason": "Unhealthy", "message": "synthetic test fixture"}] if i == 0 else []
-                    source = json.dumps({"apiVersion": "v1", "kind": "EventList",
-                                         "metadata": {"resourceVersion": "7"}, "items": items}, sort_keys=True).encode()
-                    digest = hashlib.sha256(source).hexdigest()
-                    (event_dir / f"pod-{i}.raw.json").write_bytes(source)
-                    projected = subprocess.run([NATIVE, "replay-events", "--namespace", "golden-demo",
-                                                "--pod", name, "--uid", uid, "--sha256", digest],
-                                               input=source, capture_output=True, check=True, timeout=15).stdout
-                    (event_dir / f"pod-{i}.report.json").write_bytes(projected)
-                    pins["pods"].append({"name": name, "uid": uid, "raw_sha256": digest})
-                pin_file = event_proof / "pins.json"
-                pin_file.write_text(json.dumps(pins, sort_keys=True) + "\n")
-                pin = file_hash(pin_file)
-                (event_proof / "pins.sha256").write_text(pin + "\n")
-                event_args = [sys.executable, str(SCRIPT.with_name("render_alert_event_report.py")),
-                              "--worker-result", str(integrated_result), "--native-cli", str(Path(NATIVE).resolve()),
-                              "--expected-query", query, *selection, *TARGET, "--event-dir", str(event_dir),
-                              "--event-pins", str(pin_file), "--event-pins-sha256", pin]
-                event_report = subprocess.check_output(event_args, timeout=90)
-                reviewed_events = json.loads(event_report)
-                assert reviewed_events["schema_version"] == "sre.alert-event-supplement/v1"
-                assert reviewed_events["status"] == "STRUCTURALLY_LINKED" and reviewed_events["topology_report"] == joined
-                assert reviewed_events["worker_receipt_sha256"] == file_hash(integrated_result / "receipt.json")
-                assert reviewed_events["topology_report_sha256"] == file_hash(integrated_result / "topology-report.json")
-                assert reviewed_events["event_evidence"]["warning_event_count"] == 1
-                assert [row["event_count"] for row in reviewed_events["event_evidence"]["pods"]] == [1, 0]
-                assert all(reviewed_events[key] is False for key in ("source_authenticated", "root_cause_verified",
-                           "recovery_verified", "execution_authorized", "independently_verified", "event_freshness_verified"))
-                assert b"synthetic test fixture" not in event_report
-                (event_proof / "supplement.json").write_bytes(event_report)
-                claimed = event_dir / "pod-0.report.json"
-                original = claimed.read_bytes()
-                forged = json.loads(original)
-                forged["events"][0]["reason"] = "BackOff"
-                claimed.write_text(json.dumps(forged))
-                try:
-                    rejected_event = subprocess.run(event_args, capture_output=True, timeout=90)
-                    assert rejected_event.returncode == 3 and not rejected_event.stdout
-                finally:
-                    claimed.write_bytes(original)
-                assert subprocess.check_output(event_args, timeout=90) == event_report
-                assert integrated["files"] == {p.name: file_hash(p) for p in integrated_result.iterdir()
-                                               if p.name != "receipt.json"}
-                assert json.loads((integrated_result / "receipt.json").read_bytes()) == integrated
-                event_destination = os.environ.get("SRE_ALERT_EVENT_SUPPLEMENT_PROOF")
-                if event_destination:
-                    shutil.copytree(event_proof, event_destination)
                 # Separately sample the actual native API again; not a
                 # self-reported worker source or an independent fault oracle.
                 integrated_ownership = json.loads((integrated_result / "ownership.json").read_bytes())
@@ -820,6 +850,11 @@ scrape_configs:
                         assert chain[key]["sha256"] == hashlib.sha256(admin_ownership[name]).hexdigest()
                 assert integrated_service["service_sha256"] == hashlib.sha256(admin_service["service.json"]).hexdigest()
                 assert integrated_service["endpoint_slices_sha256"] == hashlib.sha256(admin_service["endpoint-slices.json"]).hexdigest()
+                event_proof = verify_event_supplement(kube_lab, integrated_result, joined, query, selection,
+                                                      tmp_path / "event-proof")
+                event_destination = os.environ.get("SRE_ALERT_EVENT_SUPPLEMENT_PROOF")
+                if event_destination:
+                    shutil.copytree(event_proof, event_destination)
                 # A wrong explicitly pinned Service UID must leave only HOLD.
                 denied = tmp_path / "integrated-denied"
                 denied.mkdir(mode=0o700)

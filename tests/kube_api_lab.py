@@ -217,6 +217,64 @@ class KubeLab:
                ("secrets", "GET", f"/api/v1/namespaces/{NS}/secrets", None, 403)])
         self.service_rbac = json.dumps(codes, sort_keys=True).encode()
 
+    def attach_event_reader(self, repo):
+        """Separate read-only Event identity; no added privileges to the worker."""
+        base = f"/api/v1/namespaces/{NS}/events"
+        pod = json.loads(self.admin_request("GET", PODS + "/checkout-fixture-0"))
+        event = json.loads(self.admin_request("POST", base, {
+            "apiVersion": "v1", "kind": "Event", "metadata": {"name": "checkout-fixture-warning"},
+            "involvedObject": {"apiVersion": "v1", "kind": "Pod", "namespace": NS,
+                               "name": pod["metadata"]["name"], "uid": pod["metadata"]["uid"]},
+            "type": "Warning", "reason": "Unhealthy",
+            "message": "operator-authored private lab event; not a kubelet observation",
+            "source": {"component": "sre-test-fixture"},
+        }))
+        self.event_uid = event["metadata"]["uid"]
+        self.event_pod_uid = pod["metadata"]["uid"]
+        # The other observed Pod has an empty list. An unrelated Deployment
+        # event proves that the API selector excludes cross-object facts.
+        dep = json.loads(self.admin_request("GET", DEPLOY))
+        self.admin_request("POST", base, {
+            "apiVersion": "v1", "kind": "Event", "metadata": {"name": "unrelated-fixture-event"},
+            "involvedObject": {"apiVersion": "apps/v1", "kind": "Deployment", "namespace": NS,
+                               "name": dep["metadata"]["name"], "uid": dep["metadata"]["uid"]},
+            "type": "Normal", "reason": "ScalingReplicaSet", "message": "unrelated lab event",
+            "source": {"component": "sre-test-fixture"},
+        })
+        self.kube("apply", "-f", str(repo / "demo/go-observe/sre-agent-event-rbac.yaml"))
+        reader = self.kube("-n", NS, "create", "token", "sre-agent-event-reader", "--duration=10m").decode().strip()
+        assert reader and reader != self.reader
+        self.event_reader_file = self.reader_file.with_name("event-reader.token")
+        private_write(self.event_reader_file, reader + "\n")
+        path = base + "/checkout-fixture-warning"
+        checks = [
+            ("worker_event_list_denied", self.reader, "GET", base, None, 403),
+            ("event_list", reader, "GET", base, None, 200),
+            ("event_get", reader, "GET", path, None, 403),
+            ("event_create", reader, "POST", base, {}, 403),
+            ("event_patch", reader, "PATCH", path, {"message": "tamper"}, 403),
+            ("event_delete", reader, "DELETE", path, {}, 403),
+            ("pod_get", reader, "GET", PODS + "/checkout-fixture-0", None, 403),
+            ("pod_list", reader, "GET", PODS, None, 403),
+            ("deployment_get", reader, "GET", DEPLOY, None, 403),
+            ("secrets", reader, "GET", f"/api/v1/namespaces/{NS}/secrets", None, 403),
+            ("cross_namespace", reader, "GET", "/api/v1/namespaces/default/events", None, 403),
+            ("anonymous", None, "GET", base, None, 401),
+        ]
+        codes = {}
+        for name, token, method, uri, obj, expected in checks:
+            code, _ = self.request(method, uri, token=token, obj=obj, patch=method == "PATCH")
+            assert code == expected, (name, code)
+            codes[name] = code
+        self.event_rbac = json.dumps(codes, sort_keys=True).encode()
+
+    def event_snapshot(self, uid, rv):
+        # Independent admin exact-version read, not a pin computed from the
+        # observer bytes. The input event objects are still lab-authored.
+        query = urlencode({"fieldSelector": "involvedObject.uid=" + uid, "limit": 128,
+                           "resourceVersion": rv, "resourceVersionMatch": "Exact"})
+        return self.admin_request("GET", f"/api/v1/namespaces/{NS}/events?" + query)
+
     def service_ready(self, ready):
         if not hasattr(self, "slice_path"):
             return
