@@ -172,3 +172,25 @@ Run the focused tests with:
 ```bash
 PYTHONPATH=src python -m pytest -q tests/test_grpo_dataset_audit.py tests/test_grpo_diagnostic_pairs.py
 ```
+
+## Train-only TRL reward boundary
+
+`make_trl_reward` may receive a validated mixed-split dataset, but its
+reward lookup retains train Episodes only. The factory checks duplicate
+IDs across all supplied Episodes before filtering, rejects invalid
+split labels, and requires at least one train Episode. A batch containing
+any validation/test or unknown Episode ID is rejected before scoring
+any completion, including otherwise valid train completions. Repeated
+train IDs within a rollout group remain valid. Independent offline
+`evaluate_holdout` continues to use the shared scoring function for
+validation/test; this change does not modify the reward formula.
+
+```bash
+PYTHONPATH=src python -m pytest -q tests/test_grpo_reward_split.py
+```
+
+This is a narrow callback boundary, not process isolation or permission
+to train: a caller with access to private Oracle files or a manually
+relabelled Episode can bypass split metadata. Keep holdout data outside
+the trainer process, verify independently pinned split manifests, and
+review source provenance. No optimizer run or model result is implied.
