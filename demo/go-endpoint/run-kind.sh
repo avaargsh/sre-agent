@@ -9,9 +9,24 @@ if ! (umask 077; mkdir -m 0700 "$ROOT"); then
   echo "FAIL: Endpoint proof root already exists or cannot be created: $ROOT" >&2
   exit 1
 fi
-(umask 077; mkdir -m 0700 "$ROOT/control" "$ROOT/no-ready")
+(umask 077; mkdir -m 0700 "$ROOT/control" "$ROOT/no-ready" "$ROOT/readiness")
+# Refuse an accidental production context before any cluster mutation.
+if [[ "$(kubectl config current-context)" != "kind-golden-endpoint" ]] || ! kind get clusters | grep -Fxq golden-endpoint; then
+  echo "FAIL: expected disposable kind-golden-endpoint cluster" >&2
+  exit 1
+fi
+# Use a private kubeconfig generated from this local Kind cluster rather than
+# trusting the caller's potentially stale or redirected current context.
+ADMIN="$(mktemp /tmp/go-endpoint-admin.XXXXXX)"
+trap 'rm -f "$ADMIN"' EXIT
+kind get kubeconfig --name golden-endpoint > "$ADMIN"
+export KUBECONFIG="$ADMIN"
 kubectl apply -f demo/k8s/golden-stack.yaml
 kubectl apply -f demo/go-endpoint/reader-role.yaml
+# Lab-only probe checks the existing health endpoint plus a test-admin sentinel.
+# The shared golden workload and health endpoint remain unchanged.
+kubectl -n golden-demo patch deploy/checkout-api --type=json \
+  -p "$(python3 demo/go-endpoint/readiness_witness.py patch)"
 kubectl -n golden-demo rollout status deploy/checkout-api --timeout=180s
 kubectl -n golden-demo scale deploy/load-generator --replicas=1
 kubectl -n golden-demo rollout status deploy/load-generator --timeout=120s
@@ -25,10 +40,11 @@ test "$(kubectl auth can-i patch deploy/checkout-api --as="$SA" -n golden-demo)"
 test "$(kubectl auth can-i patch services/checkout-api --as="$SA" -n golden-demo)" = no
 test "$(kubectl auth can-i list secrets --as="$SA" -n golden-demo)" = no
 test "$(kubectl auth can-i list pods --as="$SA" -n golden-demo)" = no
+test "$(kubectl auth can-i create pods --subresource=exec --as="$SA" -n golden-demo)" = no
 
 SERVER="$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}')"
 kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > /tmp/go-endpoint-ca.crt
-TOKEN="$(kubectl -n golden-demo create token sre-endpoint-reader --duration=10m)"
+TOKEN="$(kubectl -n golden-demo create token sre-endpoint-reader --duration=35m)"
 OBS=/tmp/go-endpoint-observer.kubeconfig
 kubectl config --kubeconfig="$OBS" set-cluster endpoint-kind --server="$SERVER" --certificate-authority=/tmp/go-endpoint-ca.crt --embed-certs=true >/dev/null
 kubectl config --kubeconfig="$OBS" set-credentials observer --token="$TOKEN" >/dev/null
@@ -39,13 +55,18 @@ chmod 0600 "$OBS"
 # The CLI deliberately accepts no Kubernetes token. kubectl proxy authenticates
 # with the disposable read-only kubeconfig and exposes only a loopback endpoint.
 PROXY_PID=""
+READINESS_PODS=()
 restore() {
+  # If a fault was interrupted, clear the saved Pods before scaling back up.
+  for pod in "${READINESS_PODS[@]}"; do
+    kubectl -n golden-demo exec "$pod" -c checkout -- rm -f /tmp/sre-endpoint-readiness-block >/dev/null 2>&1 || true
+  done
   if [[ -n "$PROXY_PID" ]]; then
     kill "$PROXY_PID" >/dev/null 2>&1 || true
     wait "$PROXY_PID" 2>/dev/null || true
   fi
   kubectl -n golden-demo scale deploy/checkout-api --replicas=2 >/dev/null 2>&1 || true
-  rm -f "$OBS" /tmp/go-endpoint-ca.crt
+  rm -f "$OBS" /tmp/go-endpoint-ca.crt "$ADMIN"
 }
 trap restore EXIT
 
@@ -351,6 +372,57 @@ snapshot "$FAULT" after
 probe "$FAULT" after
 judge "$FAULT" endpoint-fault-001 NO_READY_ENDPOINTS NO_READY_ENDPOINTS_OBSERVED MATCHED_INJECTED_OUTAGE
 
+# A second admin-only witness distinguishes a readiness failure from downscale.
+# The observer still sees only Service + EndpointSlices and reports absence of
+# ready endpoints; it never sees the injection mechanism or Pod health.
+readiness_snapshot() {
+  local dir="$1" phase="$2" n names pod health expected="200 0"
+  if [[ "$phase" == "during" ]]; then expected="200 1"; fi
+  for n in $(seq 1 75); do
+    kubectl get --raw '/apis/apps/v1/namespaces/golden-demo/deployments/checkout-api' > "$dir/$phase-deployment.json" || return 1
+    kubectl get --raw '/api/v1/namespaces/golden-demo/pods?labelSelector=app%3Dcheckout-api&limit=3' > "$dir/$phase-pods.json" || return 1
+    if names="$(python3 demo/go-endpoint/readiness_witness.py names "$dir" "$phase")"; then
+      : > "$dir/$phase-health.txt"
+      while IFS= read -r pod; do
+        health="$(kubectl -n golden-demo exec "$pod" -c checkout -- python -c \
+          "import os, urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status, int(os.path.exists('/tmp/sre-endpoint-readiness-block')))")" || return 1
+        test "$health" = "$expected" || return 1
+        printf '%s %s\n' "$pod" "$health" >> "$dir/$phase-health.txt"
+      done <<< "$names"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "FAIL: stable running checkout Pods did not converge to expected readiness" >&2
+  return 1
+}
+READINESS="$ROOT/readiness"
+wait_ready positive "$READINESS/preflight.json"
+readiness_snapshot "$READINESS" before
+snapshot "$READINESS" before
+probe "$READINESS" before
+names="$(python3 demo/go-endpoint/readiness_witness.py names "$READINESS" before)"
+mapfile -t READINESS_PODS <<< "$names"
+for pod in "${READINESS_PODS[@]}"; do
+  kubectl -n golden-demo exec "$pod" -c checkout -- touch /tmp/sre-endpoint-readiness-block
+done
+wait_ready zero "$READINESS/preflight-zero.json"
+wait_http_failure "$READINESS/convergence-probes.txt"
+snapshot_during "$READINESS"
+probe "$READINESS" during
+readiness_snapshot "$READINESS" during
+for pod in "${READINESS_PODS[@]}"; do
+  kubectl -n golden-demo exec "$pod" -c checkout -- rm -f /tmp/sre-endpoint-readiness-block
+done
+kubectl -n golden-demo rollout status deploy/checkout-api --timeout=180s
+wait_ready positive "$READINESS/preflight-recovered.json"
+snapshot "$READINESS" after
+probe "$READINESS" after
+readiness_snapshot "$READINESS" after
+python3 demo/go-endpoint/readiness_witness.py verify "$READINESS"
+judge "$READINESS" endpoint-readiness-001 NO_READY_ENDPOINTS NO_READY_ENDPOINTS_OBSERVED MATCHED_INJECTED_OUTAGE
+READINESS_PODS=()
+
 python3 - <<'PY'
 import json,pathlib
 base=pathlib.Path('/tmp/go-endpoint-proof/no-ready')
@@ -389,7 +461,7 @@ test "$(kubectl -n golden-demo get svc checkout-api -o jsonpath='{.spec.ports[0]
 test "$(kubectl -n golden-demo get svc checkout-api -o jsonpath='{.spec.selector.app}')" = checkout-api
 echo "PASS: test-only backend scaled back up; no SRE Agent write permission"
 
-# Inventory only after both cases, forged-input checks and recovery checks.
+# Inventory only after all three cases, forged-input checks and recovery checks.
 manifest="$(python3 demo/go-endpoint/incident_manifest.py build "$ROOT")"
 (umask 077; set -o noclobber; printf '%s\n' "$manifest" > "$ROOT/incident-manifest.json")
 python3 demo/go-endpoint/incident_manifest.py verify "$ROOT"

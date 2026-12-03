@@ -23,3 +23,8 @@ def test_endpoint_kind_upload_requires_artifact_and_reverifies_download():
     assert 'test "$(git rev-parse HEAD)" = "${{ github.sha }}"' in text
     assert 'test -f "$RUNNER_TEMP/endpoint-proof/incident-manifest.json"' in text
     assert 'python3 demo/go-endpoint/incident_manifest.py verify "$RUNNER_TEMP/endpoint-proof"' in text
+
+
+def test_endpoint_kind_reverifies_readiness_witness_after_download():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert 'python3 demo/go-endpoint/readiness_witness.py verify "$RUNNER_TEMP/endpoint-proof/readiness"' in text
