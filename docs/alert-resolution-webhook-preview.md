@@ -145,3 +145,32 @@ the original delivery in both cases, without modifying its bytes; missing
 marker rejects resolution. These are fault-injection tests, not process
 kill, disk-loss or power-failure experiments. No automatic Worker retry
 or lifecycle closure is granted.
+
+## Offline indexed episode proof review
+
+The producer acceptance now independently checks the six-file episode export
+against its four-file resolution journal before uploading the episode artifact.
+It recomputes the episode and both delivery identities, requires distinct
+firing bytes but identical complete group/member identity and start times,
+checks exact receipt fields and the domain-separated journal key, and replays
+both frozen firing plans using the supplied native CLI. The original worker
+and resolution proof formats are unchanged.
+
+After extracting both artifacts into a trusted local directory, use:
+
+```bash
+python demo/go-observe/verify_alert_episode_proof.py \
+  --episode-proof /secure/episode-proof/readiness \
+  --resolution-record /secure/resolution-proof/readiness/resolution-RECORD_SHA \
+  --native-cli /secure/sre-agent \
+  --cluster lab-a --namespace golden-demo --deployment checkout-api
+```
+
+Exit 0 emits STRUCTURALLY_LINKED with episode, representative, variant and
+resolution digests; exit 3 emits UNKNOWN and no success JSON. The checker
+requires the expected lab mTLS receipt shape, but cannot authenticate a
+historical connection from a JSON flag, prove first-observed ordering, or
+attest wholly replaced artifacts. It does not establish source provenance,
+service recovery, root cause, retry or execution authority. Use a trusted
+exact native executable and extracted snapshots; the local regression
+deliberately substitutes the planner.

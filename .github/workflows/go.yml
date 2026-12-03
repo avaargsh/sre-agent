@@ -46,7 +46,7 @@ jobs:
           "$RUNNER_TEMP/sre-alert-venv/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/sre-alert-wheel/*.whl
           SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
           SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
-            python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_status.py tests/test_alert_rca_binding.py tests/test_alert_resolution.py tests/test_alert_resolution_journal.py tests/test_alert_resolution_webhook.py tests/test_alert_resolution_lookup.py tests/test_alert_episode_index.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
+            python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_status.py tests/test_alert_rca_binding.py tests/test_alert_resolution.py tests/test_alert_resolution_journal.py tests/test_alert_resolution_webhook.py tests/test_alert_resolution_lookup.py tests/test_alert_episode_index.py tests/test_alert_episode_proof.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
               -k 'not real_alertmanager' | tee "$RUNNER_TEMP/sre-exact-go/alert-webhook.log"
       - name: Fetch checksum-pinned real Prometheus and Alertmanager release binaries
         shell: bash
@@ -158,14 +158,20 @@ jobs:
           name: sre-resolution-producer-proof-${{ github.sha }}
           path: ${{ runner.temp }}/sre-resolution-proof/
           if-no-files-found: error
-      - name: Require indexed episode proof for all producer scenarios
+      - name: Replay indexed episode proof against resolved journal for all producer scenarios
+        shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           for scenario in fixture scale-zero readiness; do
-            for file in representative.json firing-replay.json variant-receipt.json variant-alert.json variant-plan.json resolution-record-key.txt; do
-              test -s "$RUNNER_TEMP/sre-episode-proof/$scenario/$file"
-            done
-          done
+            records=("$RUNNER_TEMP/sre-resolution-proof/$scenario"/resolution-*)
+            test "${#records[@]}" -eq 1
+            python demo/go-observe/verify_alert_episode_proof.py \
+              --episode-proof "$RUNNER_TEMP/sre-episode-proof/$scenario" \
+              --resolution-record "${records[0]}" \
+              --native-cli "$RUNNER_TEMP/sre-exact-go/sre-agent" \
+              --cluster lab-a --namespace golden-demo --deployment checkout-api
+          done | tee "$RUNNER_TEMP/sre-exact-go/episode-producer-review.log"
       - uses: actions/upload-artifact@v4
         with:
           name: sre-episode-producer-proof-${{ github.sha }}
