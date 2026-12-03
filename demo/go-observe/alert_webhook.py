@@ -12,6 +12,7 @@ import stat
 import ssl
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 MAX_ALERT = 1 << 20
 MAX_PLAN = 16 << 10  # matches the native VerifyPlan limit
@@ -91,6 +92,39 @@ def admit(spool, native, raw, target):
                       'execution_authorized': False}
 
 
+def admit_resolution(delivery, journal, native, raw, target):
+    # The operator pins one previously admitted delivery. Never infer an
+    # active episode from a group key, scan the spool, or release a claim.
+    from alert_resolution import members
+    from alert_resolution_journal import record, write
+
+    if not private_dir(delivery) or set(p.name for p in delivery.iterdir()) != {'alert.json', 'plan.json'}:
+        raise ValueError('invalid selected delivery')
+    firing = read_private(delivery / 'alert.json', MAX_ALERT)
+    plan = read_private(delivery / 'plan.json', MAX_PLAN)
+    digest = hashlib.sha256(firing).hexdigest()
+    key = hashlib.sha256((digest + ':' + hashlib.sha256(plan).hexdigest()).encode('ascii')).hexdigest()
+    if delivery.name != 'delivery-' + key:
+        raise ValueError('selected delivery changed')
+    scope = dict(zip(('cluster', 'namespace', 'deployment'), target))
+    # A nonmatching notification is a permanent admission rejection. Storage,
+    # plan replay and journal errors remain retryable HTTP 503, not closure.
+    original = members(firing, scope, 'firing')
+    try:
+        if members(raw, scope, 'resolved') != original:
+            return 422, {'status': 'REJECTED'}
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return 422, {'status': 'REJECTED'}
+    with TemporaryDirectory(prefix='sre-resolved-http-') as directory:
+        stage = Path(directory)
+        for name, data in (('firing.json', firing), ('plan.json', plan), ('resolved.json', raw)):
+            write(stage / name, data)
+        receipt = record(SimpleNamespace(firing=stage / 'firing.json', plan=stage / 'plan.json',
+                         resolved=stage / 'resolved.json', journal=journal, native_cli=native, **scope))
+    return (202 if receipt['journal_status'] == 'RECORDED' else 200), {
+        **receipt, 'investigation_started': False}
+
+
 def tls_policy(cert_file, key_file, ca_file, client_sha256):
     """Trust one operator-pinned leaf, only after normal client chain validation."""
     if not re.fullmatch(r'[0-9a-f]{64}', client_sha256):
@@ -129,11 +163,19 @@ class PinnedTLSHTTPServer(HTTPServer):
             raise
 
 
-def make_server(port, spool, native, token, cluster, namespace, deployment, *, policy=None):
+def make_server(port, spool, native, token, cluster, namespace, deployment, *, policy=None, resolution=None):
     spool, native = Path(spool).absolute(), Path(native).absolute()
     if (not private_dir(spool) or not native.is_file() or not os.access(native, os.X_OK)
             or not re.fullmatch(r'[!-~]{1,4096}', token) or not all((cluster, namespace, deployment))):
         raise ValueError('invalid receiver configuration')
+    if resolution is not None:
+        delivery, journal = (Path(path).absolute() for path in resolution)
+        if (delivery.parent != spool or not re.fullmatch(r'delivery-[0-9a-f]{64}', delivery.name)
+                or not private_dir(delivery) or not private_dir(journal)
+                or journal.resolve().is_relative_to(spool.resolve())
+                or spool.resolve().is_relative_to(journal.resolve())):
+            raise ValueError('invalid resolution configuration')
+        resolution = delivery, journal
     expected = ('Bearer ' + token).encode('ascii')
 
     class Handler(BaseHTTPRequestHandler):
@@ -177,8 +219,18 @@ def make_server(port, spool, native, token, cluster, namespace, deployment, *, p
                 raw = self.rfile.read(size)
                 if len(raw) != size:
                     return reject(400)
-                code, body = admit(spool, native, raw, (cluster, namespace, deployment))
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+                status = None
+                if resolution is not None:
+                    from alert_resolution import decode
+                    try:
+                        status = decode(raw).get('status')
+                    except (ValueError, TypeError, AttributeError, RecursionError):
+                        return reject(422)
+                if status == 'resolved':
+                    code, body = admit_resolution(*resolution, native, raw, (cluster, namespace, deployment))
+                else:
+                    code, body = admit(spool, native, raw, (cluster, namespace, deployment))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError, subprocess.TimeoutExpired):
                 return reject(503)
             # This is a statement about this live transport only. Frozen
             # alert/plan files are not signed and retain source_authenticated=false.
@@ -201,7 +253,12 @@ def main():
     for name in ('tls-cert-file', 'tls-key-file', 'tls-client-ca-file'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--tls-client-sha256', help='pinned SHA-256 of client leaf DER')
+    parser.add_argument('--resolution-delivery', type=Path, help='operator-selected existing firing delivery directory')
+    parser.add_argument('--resolution-journal', type=Path, help='separate private resolution journal')
     args = parser.parse_args()
+    resolution = (args.resolution_delivery, args.resolution_journal)
+    if any(value is not None for value in resolution) and not all(resolution):
+        parser.error('both resolution options are required together')
     tls_args = (args.tls_cert_file, args.tls_key_file, args.tls_client_ca_file, args.tls_client_sha256)
     if any(value is not None for value in tls_args) and not all(tls_args):
         parser.error('all four mutual TLS options are required together')
@@ -213,7 +270,8 @@ def main():
         parser.error('token file must be private')
     token = read_private(args.token_file, 4097).decode('ascii').rstrip('\n')
     with make_server(args.port, args.spool, args.native_cli, token, args.cluster,
-                     args.namespace, args.deployment, policy=policy) as server:
+                     args.namespace, args.deployment, policy=policy,
+                     resolution=resolution if all(resolution) else None) as server:
         print(json.dumps({'status': 'LISTENING', 'host': '127.0.0.1',
                           'port': server.server_port, 'mutual_tls': policy is not None}), flush=True)
         server.serve_forever()
