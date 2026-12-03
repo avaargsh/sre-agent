@@ -10,6 +10,7 @@ on:
     paths:
       - "cmd/sre-agent/**"
       - "internal/observe/**"
+      - "internal/alertintake/**"
       - "internal/sourcejson/**"
       - "internal/evidence/**"
       - "demo/k8s/**"
@@ -22,6 +23,7 @@ on:
     paths:
       - "cmd/sre-agent/**"
       - "internal/observe/**"
+      - "internal/alertintake/**"
       - "internal/sourcejson/**"
       - "internal/evidence/**"
       - "demo/k8s/**"
@@ -40,6 +42,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Confirm exact event commit before live observation
+        run: test "$(git rev-parse HEAD)" = "${{ github.sha }}"
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -87,15 +91,22 @@ jobs:
             --file /tmp/sre-agent-alertmanager.json --cluster golden-aiops \
             --namespace golden-demo --deployment checkout-api \
             --out /tmp/sre-agent-alert-plan.json
-          /tmp/sre-agent investigate-alert \
-            --alert-file /tmp/sre-agent-alertmanager.json \
-            --plan /tmp/sre-agent-alert-plan.json --cluster golden-aiops \
-            --namespace golden-demo --deployment checkout-api \
-            --kube-api "$KUBE_API" --ca-file /tmp/sre-agent-ca.pem \
-            --kube-token-file /tmp/sre-agent-reader.token \
-            --prometheus http://127.0.0.1:19090 \
-            --query 'max(checkout_request_latency_seconds)' \
-            --out /tmp/sre-agent-alert-evidence.json
+          DELIVERY_DIR="$(mktemp -d /tmp/sre-alert-delivery.XXXXXX)"
+          for attempt in collected reused; do
+            /tmp/sre-agent investigate-alert \
+              --alert-file /tmp/sre-agent-alertmanager.json \
+              --plan /tmp/sre-agent-alert-plan.json --cluster golden-aiops \
+              --namespace golden-demo --deployment checkout-api \
+              --kube-api "$KUBE_API" --ca-file /tmp/sre-agent-ca.pem \
+              --kube-token-file /tmp/sre-agent-reader.token \
+              --prometheus http://127.0.0.1:19090 \
+              --query 'max(checkout_request_latency_seconds)' \
+              --dedup-dir "$DELIVERY_DIR" > "/tmp/sre-agent-alert-$attempt.json"
+          done
+          python demo/go-observe/verify_alert_delivery.py "$DELIVERY_DIR" \
+            /tmp/sre-agent-alertmanager.json /tmp/sre-agent-alert-plan.json \
+            /tmp/sre-agent-alert-collected.json /tmp/sre-agent-alert-reused.json \
+            /tmp/sre-agent-alert-evidence.json
           /tmp/sre-agent verify-bundle --file /tmp/sre-agent-alert-evidence.json
           python - <<'PY'
           import hashlib, json, pathlib
@@ -202,6 +213,8 @@ jobs:
             /tmp/sre-agent-checkout-evidence.json
             /tmp/sre-agent-alertmanager.json
             /tmp/sre-agent-alert-plan.json
+            /tmp/sre-agent-alert-collected.json
+            /tmp/sre-agent-alert-reused.json
             /tmp/sre-agent-alert-evidence.json
             /tmp/sre-agent-alert-review.json
             /tmp/sre-agent-alert-rca.json
