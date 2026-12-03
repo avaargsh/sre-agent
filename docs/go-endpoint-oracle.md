@@ -20,6 +20,20 @@ a backend crash, downscale, readiness failure, failed rollout, lack of eligible
 Pods, or EndpointSlice-controller fault. Accordingly, the model-independent
 baseline uses **NO_READY_ENDPOINTS_OBSERVED**, not BACKEND_DOWN_CONFIRMED.
 
+## Readiness-only lab incident (candidate)
+
+The same disposable-Kind harness now includes a third phase sequence. It
+installs a lab-only readiness probe that checks the normal in-Pod health
+endpoint and a sentinel file. The test admin creates the sentinel in the
+two existing checkout containers, waits for zero ready endpoints and failed
+Service HTTP probes, then clears it and verifies recovery. An independent
+admin-side witness requires two desired/running replicas throughout, stable
+Deployment generation and Pod/ReplicaSet/container identities, unchanged
+restart counts, explicit Ready conditions, and successful direct in-Pod
+health checks and the expected sentinel state before/during/after. The observer still only reads Service and
+EndpointSlice resources and returns `NO_READY_ENDPOINTS_OBSERVED`, not a
+root-cause claim. No live execution is established by this source change.
+
 ## Read-only commands
 
 \`sre-agent diagnose-endpoints\` consumes frozen Kubernetes Service and
@@ -310,7 +324,7 @@ Kind proof or a production release approval.
 ### Incident evidence inventory
 
 After the control, fault, negative-input and recovery gates complete, the
-The disposable Kind harness requires `/tmp/go-endpoint-proof` to be
+kind harness freezes the proof inventory. The disposable Kind harness requires `/tmp/go-endpoint-proof` to be
 **absent at startup**. It creates private (0700) proof and scenario directories
 once, before any Kubernetes mutation, and rejects a pre-existing directory,
 file or symlink rather than merging runs or overwriting prior evidence.
@@ -318,11 +332,11 @@ Preserve or relocate the previous proof before retrying in a fresh disposable
 lab; the script never deletes previous incident evidence.
 
 Kind harness writes a create-only `incident-manifest.json` in the proof
-root. The versioned `sre.endpoint-lab-manifest/v1` inventory records 46
-required files (the three phases in both scenarios, observer archive and
-pin, replay receipt, unpacked sources, prediction, episode, evaluation and
-fault-specific evidence/negative cases). Optional preflight diagnostics are
-not inventoried. Each entry records a relative path, exact byte length and
+root. The versioned `sre.endpoint-lab-manifest/v2` inventory requires all three
+scenarios, including actual preflight Service/EndpointSlice pairs, the
+readiness-only Deployment/Pod/direct-health witness and the existing
+observer, replay, Oracle and negative-input evidence. Historical v1 proofs
+must use their producing revision for verification. Each entry records a relative path, exact byte length and
 SHA-256. No raw source bytes are copied into the manifest.
 
 From the repository checkout, after extracting a proof artifact into a trusted,
@@ -330,6 +344,7 @@ quiescent directory, run:
 
 ```bash
 python3 demo/go-endpoint/incident_manifest.py verify /path/to/go-endpoint-proof
+python3 demo/go-endpoint/readiness_witness.py verify /path/to/go-endpoint-proof/readiness
 ```
 
 Verification recomputes the canonical inventory and requires exact manifest
