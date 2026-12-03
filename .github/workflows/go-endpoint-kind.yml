@@ -91,15 +91,16 @@ jobs:
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/endpoint-wheel" .
           python -m venv "$RUNNER_TEMP/endpoint-venv"
           "$RUNNER_TEMP/endpoint-venv/bin/python" -m pip install --no-deps --no-index "$RUNNER_TEMP"/endpoint-wheel/*.whl
-      - name: Re-render downloaded captures to pinned JSON and printable RCA
+      - name: Recheck independent Oracle and render pinned JSON and printable RCA
         run: |
           python demo/go-endpoint/render_lab_rca.py \
             --proof "$RUNNER_TEMP/endpoint-proof" \
             --out "$RUNNER_TEMP/endpoint-rca" \
             --cli "$RUNNER_TEMP/endpoint-venv/bin/agentic-aiops" \
-            --native-cli "$RUNNER_TEMP/sre-endpoint-replay"
+            --native-cli "$RUNNER_TEMP/sre-endpoint-replay" \
+            --recheck-oracle
           test -z "$(git status --porcelain --untracked-files=normal)"
-      - name: Upload separate RCA reports and binding receipt
+      - name: Upload RCA reports, independent Oracle recheck and binding receipt
         uses: actions/upload-artifact@v4
         with:
           name: go-endpoint-rca-${{ github.sha }}

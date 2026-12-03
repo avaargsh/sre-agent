@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 
 import check_replay
 import incident_manifest
+import verify_lab_oracle
 
 CASES = {"control": "READY_ENDPOINTS_OBSERVED",
          "no-ready": "NO_READY_ENDPOINTS_OBSERVED",
@@ -66,17 +67,20 @@ def run_cli(cli, native, work, pin, uid, format_name):
     return result.stdout
 
 
-def render(root, out, cli, native):
+def render(root, out, cli, native, *, recheck_oracle=False):
     require(all(p.is_absolute() and p.is_file() and os.access(p, os.X_OK)
                 for p in (cli, native)), "trusted absolute executable paths required")
     root, out = root.absolute(), out.absolute()
     require(not out.resolve().is_relative_to(root.resolve()) and not out.exists() and not out.is_symlink(),
             "new report output outside proof directory required")
     reports, cases = {}, []
+    oracle = verify_lab_oracle.verify(root, native) if recheck_oracle else None
     descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         manifest = incident_manifest.read_file(descriptor, "incident-manifest.json", 65536)
         require(incident_manifest.build(descriptor) == manifest, "invalid lab manifest")
+        if oracle is not None:
+            require(oracle["manifest_sha256"] == sha(manifest), "Oracle and RCA proof inventories differ")
         inventory = {item["path"]: item for item in decode(manifest)["artifacts"]}
         for case, classification in CASES.items():
             with TemporaryDirectory(prefix="endpoint-lab-rca-") as directory:
@@ -138,6 +142,10 @@ def render(root, out, cli, native):
                "status": "REPLAYED", "cases": cases, "source_authenticated": False,
                "causality_verified": False, "recovery_verified": False,
                "execution_authorized": False, "production_eligible": False}
+    if oracle is not None:
+        oracle_raw = (json.dumps(oracle, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        reports["oracle-recheck.json"] = oracle_raw
+        receipt["oracle_recheck_sha256"] = sha(oracle_raw)
     # Publish only after every case succeeds. The receipt is written last;
     # absence of the receipt means an incomplete output, never a success.
     out.mkdir(mode=0o700)
@@ -154,12 +162,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("proof", "out", "cli", "native-cli"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--recheck-oracle", action="store_true",
+                        help="require independent phase/Oracle replay before publishing any reports")
     args = parser.parse_args()
     try:
-        print(json.dumps(render(args.proof, args.out, args.cli, args.native_cli), sort_keys=True))
+        print(json.dumps(render(args.proof, args.out, args.cli, args.native_cli, recheck_oracle=args.recheck_oracle), sort_keys=True))
         return 0
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
-            subprocess.TimeoutExpired):
+            IndexError, subprocess.TimeoutExpired):
         print("UNKNOWN: lab RCA rendering rejected", file=sys.stderr)
         return 3
 

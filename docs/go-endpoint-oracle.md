@@ -367,7 +367,8 @@ python demo/go-endpoint/render_lab_rca.py \
   --proof /absolute/downloaded-proof \
   --out /absolute/new-report-directory \
   --cli /absolute/venv/bin/agentic-aiops \
-  --native-cli /absolute/sre-agent
+  --native-cli /absolute/sre-agent \
+  --recheck-oracle
 ```
 
 The new output directory must be outside the proof. Each of the control,
@@ -376,13 +377,27 @@ snapshot, checked against the lab manifest and archived replay/prediction,
 and replayed with the installed CLI. The lab uses its fixed target/selector/
 port plus the stable Service UID from the three test-admin Service snapshots;
 the local archive pin gives byte continuity, not independent provenance.
+With the mandatory CI `--recheck-oracle` gate, the same frozen manifest
+also binds all raw admin Service/EndpointSlice snapshots and exact three-probe
+records to the archived Episode. The verifier replays the observer capture,
+requires the Prediction's original raw sources to match it, then independently
+runs the native `evaluate-endpoints` and matches the archived evaluation bytes,
+expected verdict, and input digests. The convergence probe record, zero-Pod
+witness, and readiness-only witness are rechecked from private snapshots.
+A changed or re-packed Episode, inconsistent raw evidence, failed recovery
+probe, or forged evaluation rejects before any report is published.
+`oracle-recheck.json` is included in the output and its digest is bound
+by the RCA receipt. For source-only historical replay without this optional
+operator flag, no Oracle recheck receipt is emitted; that is not the CI gate.
+
 Both report formats must bind the capture and replay receipt. The final
 `rca-receipt.json` records the manifest, capture, replay and report digests.
 A mismatch in any case produces no successful report receipt; the original
 proof directory is never modified.
 
 The separate `go-endpoint-rca-<event-sha>` artifact contains three Markdown
-reports, three JSON reports and the binding receipt, only after all checks pass.
+reports, three JSON reports, the independent Oracle recheck receipt and the binding receipt, only after all checks pass.
 The reports remain **UNKNOWN root cause**, with execution, recovery and
-production eligibility unverified. This integration step does not replace the
+production eligibility unverified. Replaying administratively supplied probes
+does not independently authenticate how the files were collected. This integration step does not replace the
 independent lab Oracle or prove that a live Kind run has taken place.

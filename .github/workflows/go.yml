@@ -48,6 +48,14 @@ jobs:
           SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
             python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_status.py tests/test_alert_rca_binding.py tests/test_alert_resolution.py tests/test_alert_resolution_journal.py tests/test_alert_resolution_webhook.py tests/test_alert_resolution_lookup.py tests/test_alert_episode_index.py tests/test_alert_episode_proof.py tests/test_alert_topology_report.py tests/test_alert_change_timeline.py tests/test_alert_event_evidence.py tests/test_alert_event_supplement.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
               -k 'not real_alertmanager' | tee "$RUNNER_TEMP/sre-exact-go/alert-webhook.log"
+      - name: Recheck downloaded Endpoint proof with exact native Oracle (synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+          SRE_ENDPOINT_ORACLE_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
+            python -m pytest -v tests/test_endpoint_lab_oracle_recheck.py \
+              | tee "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
       - name: Fetch checksum-pinned real Prometheus and Alertmanager release binaries
         shell: bash
         run: |

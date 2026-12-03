@@ -44,3 +44,13 @@ def test_downloaded_proof_to_installed_native_rca():
     assert '--out "$RUNNER_TEMP/endpoint-rca"' in text
     assert '      - "src/agentic_aiops/**"' in text
     assert '      - "pyproject.toml"' in text
+
+
+def test_downloaded_oracle_gate_is_mandatory_before_reports_published():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    replay = 'python demo/go-endpoint/render_lab_rca.py'
+    assert text.index(replay) < text.index('--recheck-oracle') < text.index('name: go-endpoint-rca-${{ github.sha }}')
+    contracts = WORKFLOW.with_name("go.yml").read_text(encoding="utf-8")
+    assert 'SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent"' in contracts
+    assert 'SRE_ENDPOINT_ORACLE_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops"' in contracts
+    assert 'python -m pytest -v tests/test_endpoint_lab_oracle_recheck.py' in contracts
