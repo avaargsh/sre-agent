@@ -124,6 +124,7 @@ jobs:
           export SRE_ALERT_RESOLUTION_PROOF_ROOT="$RUNNER_TEMP/sre-resolution-proof"
           export SRE_ALERT_EPISODE_PROOF_ROOT="$RUNNER_TEMP/sre-episode-proof"
           export SRE_ALERT_OWNERSHIP_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/ownership"
+          export SRE_ALERT_SERVICE_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/service"
           python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and not fixture' \
             | tee "$RUNNER_TEMP/sre-exact-go/kube-producer.log"
           for scenario in scale-zero readiness; do
@@ -135,6 +136,10 @@ jobs:
             --parent "$SRE_ALERT_KUBE_PROOF_ROOT/readiness" --proof "$SRE_ALERT_OWNERSHIP_PROOF" \
             --native-cli "$SRE_ALERT_WEBHOOK_CLI" --expected-sha "${{ github.sha }}" \
             | tee "$RUNNER_TEMP/sre-exact-go/kube-ownership-review.log"
+          python demo/go-observe/verify_alert_service_proof.py \
+            --parent "$SRE_ALERT_KUBE_PROOF_ROOT/readiness" --ownership "$SRE_ALERT_OWNERSHIP_PROOF" \
+            --proof "$SRE_ALERT_SERVICE_PROOF" --native-cli "$SRE_ALERT_WEBHOOK_CLI" --expected-sha "${{ github.sha }}" \
+            | tee "$RUNNER_TEMP/sre-exact-go/kube-service-review.log"
       - name: Upload native control-plane proof (not running workload evidence)
         uses: actions/upload-artifact@v4
         with:

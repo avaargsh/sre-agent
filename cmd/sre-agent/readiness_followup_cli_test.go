@@ -99,7 +99,14 @@ func TestOwnershipFollowupCLI(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/replicasets/"):
 			fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"uid":"r1","name":"checkout-rs","namespace":"golden-demo","resourceVersion":"6","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"checkout-api","uid":"d1","controller":true}]}}`)
 		case strings.HasSuffix(r.URL.Path, "/pods/checkout-api-0"):
-			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Pod","metadata":{"uid":"p-1","name":"checkout-api-0","namespace":"golden-demo","resourceVersion":"8","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"checkout-rs","uid":"r1","controller":true}]}}`)
+			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Pod","metadata":{"uid":"p-1","name":"checkout-api-0","namespace":"golden-demo","resourceVersion":"8","labels":{"app":"checkout-api"},"ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"checkout-rs","uid":"r1","controller":true}]},"status":{"phase":"Running","podIP":"10.0.0.2","podIPs":[{"ip":"10.0.0.2"}],"conditions":[{"type":"Ready","status":"False"}]}}`)
+		case strings.HasSuffix(r.URL.Path, "/services/checkout"):
+			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Service","metadata":{"uid":"svc1","name":"checkout","namespace":"golden-demo","resourceVersion":"11"},"spec":{"type":"ClusterIP","clusterIP":"10.1.0.2","ipFamilies":["IPv4"],"selector":{"app":"checkout-api"},"ports":[{"name":"http","port":80,"targetPort":8080,"protocol":"TCP"}]}}`)
+		case strings.HasSuffix(r.URL.Path, "/endpointslices"):
+			if r.URL.Query().Get("labelSelector") != "kubernetes.io/service-name=checkout" || r.URL.Query().Get("limit") != "129" {
+				t.Error("unexpected slice list query")
+			}
+			fmt.Fprint(w, `{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSliceList","metadata":{"resourceVersion":"15"},"items":[{"metadata":{"name":"checkout-slice","uid":"slice1","namespace":"golden-demo","resourceVersion":"14","labels":{"kubernetes.io/service-name":"checkout"},"ownerReferences":[{"apiVersion":"v1","kind":"Service","name":"checkout","uid":"svc1","controller":true}]},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":8080}],"endpoints":[{"addresses":["10.0.0.2"],"conditions":{"ready":false},"targetRef":{"apiVersion":"v1","kind":"Pod","namespace":"golden-demo","name":"checkout-api-0","uid":"p-1"}}]}]}`)
 		case strings.HasSuffix(r.URL.Path, "/pods"):
 			fmt.Fprint(w, `{"metadata":{"resourceVersion":"8"},"items":[{"metadata":{"uid":"p-1","name":"checkout-api-0","namespace":"golden-demo","resourceVersion":"8","labels":{"app":"checkout-api"}},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}]}}]}`)
 		case r.URL.Path == "/api/v1/query":
@@ -142,6 +149,38 @@ func TestOwnershipFollowupCLI(t *testing.T) {
 	if run(offline, &out, &errs) != 0 || !bytes.Equal(out.Bytes(), good) {
 		t.Fatal(errs.String())
 	}
+	serviceArgs := append(append([]string{}, args...), "--ownership", proof, "--service", "checkout", "--service-uid", "svc1", "--expected-target-port", "8080", "--expected-selector", "app=checkout-api")
+	serviceLive := append(append([]string{"followup-alert-service"}, serviceArgs...), "--kube-api", srv.URL)
+	out.Reset()
+	if run(serviceLive, &out, &errs) != 0 {
+		t.Fatal(errs.String())
+	}
+	if calls.Load() != 19 {
+		t.Fatalf("reads=%d", calls.Load())
+	}
+	serviceProof := filepath.Join(t.TempDir(), "service-topology.json")
+	serviceGood := append([]byte(nil), out.Bytes()...)
+	var svc observe.ServiceTopologyFollowup
+	if json.Unmarshal(serviceGood, &svc) != nil || svc.Status != "LINKED" || len(svc.Links) != 1 || svc.ReadyEndpoints != 0 {
+		t.Fatal("unexpected topology")
+	}
+	if err := os.WriteFile(serviceProof, serviceGood, 0600); err != nil {
+		t.Fatal(err)
+	}
+	serviceOffline := append(append([]string{"verify-alert-service-topology"}, serviceArgs...), "--service-topology", serviceProof)
+	out.Reset()
+	if run(serviceOffline, &out, &errs) != 0 || !bytes.Equal(out.Bytes(), serviceGood) {
+		t.Fatal(errs.String())
+	}
+	svc.Links[0].Ready = true
+	invalid, _ := json.Marshal(svc)
+	if err := os.WriteFile(serviceProof, append(invalid, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if run(serviceOffline, &out, &errs) != 3 || out.Len() != 0 {
+		t.Fatal("contradictory ready accepted")
+	}
 	var result observe.OwnershipFollowup
 	if json.Unmarshal(good, &result) != nil {
 		t.Fatal("decode")
@@ -159,7 +198,7 @@ func TestOwnershipFollowupCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if run(live, &out, &errs) != 3 || out.Len() != 0 || calls.Load() != 13 {
+	if run(live, &out, &errs) != 3 || out.Len() != 0 || calls.Load() != 19 {
 		t.Fatal("noncanonical parent reached API")
 	}
 }

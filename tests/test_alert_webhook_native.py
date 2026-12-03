@@ -586,6 +586,7 @@ scrape_configs:
         if kube_lab:
             if api_mode == "readiness":
                 kube_lab.attach_ownership(SCRIPT.parents[2])
+                kube_lab.attach_service_topology(SCRIPT.parents[2])
             kube_lab.fault(api_mode)
         failed.set()
         statuses.append(http_get(target_port, "/metrics")[0])
@@ -681,6 +682,17 @@ scrape_configs:
                 assert observed_ownership["status"] == "LINKED" and len(observed_ownership["chains"]) == 2
                 assert len({c["replica_set"]["uid"] for c in observed_ownership["chains"]}) == 1
                 ownership_files = {"ownership.json": ownership, **kube_lab.ownership_snapshots(observed_ownership)}
+                own_file = tmp_path / "ownership.json"
+                own_file.write_bytes(ownership)
+                svc_scope = [*own_scope, "--ownership", own_file, "--service", "checkout-api",
+                             "--service-uid", kube_lab.service_uid, "--expected-target-port", "8080",
+                             "--expected-selector", "app=checkout-api"]
+                service_topology = native("followup-alert-service", *svc_scope, "--kube-api", kube_lab.url,
+                                          "--ca-file", kube_lab.ca, "--kube-token-file", kube_lab.reader_file)
+                svc_report = json.loads(service_topology)
+                assert svc_report["status"] == "LINKED" and svc_report["ready_endpoints"] == 0 and len(svc_report["links"]) == 2
+                service_files = {"service-topology.json": service_topology, **kube_lab.service_snapshots(svc_report)}
+
 
         else:
             assert hypotheses == []
@@ -788,6 +800,36 @@ scrape_configs:
                         "--parent", str(out), "--native-cli", str(Path(NATIVE).resolve()), "--expected-sha", expected]
         accepted = subprocess.run([*own_verifier, "--proof", str(own_path)], check=True, capture_output=True, timeout=30)
         assert json.loads(accepted.stdout)["chains"] == 2
+        svc_path = Path(os.environ.get("SRE_ALERT_SERVICE_PROOF", str(tmp_path / "service-proof")))
+        svc_path.mkdir(mode=0o700)
+        for name, raw in service_files.items():
+            (svc_path / name).write_bytes(raw)
+        svc_manifest = {"schema_version": "sre.alert-service-lab/v1", "status": "PASS",
+                        "git_sha": expected, "ownership_manifest_sha256": file_hash(own_path / "manifest.json"),
+                        "service_uid": kube_lab.service_uid, "synthetic_workload_fixture": True,
+                        "files": {name: file_hash(svc_path / name) for name in service_files},
+                        **{k: False for k in ("source_authenticated", "root_cause_verified",
+                                               "recovery_verified", "execution_authorized")}}
+        (svc_path / "manifest.json").write_text(json.dumps(svc_manifest, sort_keys=True) + "\n")
+        svc_verify = [sys.executable, str(SCRIPT.with_name("verify_alert_service_proof.py")),
+                      "--parent", str(out), "--ownership", str(own_path), "--native-cli", str(Path(NATIVE).resolve()),
+                      "--expected-sha", expected]
+        checked = subprocess.run([*svc_verify, "--proof", str(svc_path)], check=True, capture_output=True, timeout=30)
+        assert json.loads(checked.stdout)["links"] == 2
+        for mode in ("wrong-target", "repinned-address"):
+            broken = tmp_path / mode
+            shutil.copytree(svc_path, broken)
+            claim = json.loads((broken / "service-topology.json").read_bytes())
+            if mode == "wrong-target":
+                claim["links"][0]["pod_uid"] = "replacement"
+            else:
+                claim["links"][0]["address_sha256"] = "0" * 64
+            (broken / "service-topology.json").write_text(json.dumps(claim, separators=(",", ":")) + "\n")
+            manifest = json.loads((broken / "manifest.json").read_bytes())
+            manifest["files"]["service-topology.json"] = file_hash(broken / "service-topology.json")
+            (broken / "manifest.json").write_text(json.dumps(manifest))
+            assert subprocess.run([*svc_verify, "--proof", str(broken)], capture_output=True, timeout=30).returncode == 3
+
         for mode in ("wrong-edge", "repinned-source-digest"):
             broken = tmp_path / mode
             shutil.copytree(own_path, broken)

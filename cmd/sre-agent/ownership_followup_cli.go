@@ -18,9 +18,23 @@ import (
 // Invoke only against operator-selected, previously reviewed alert evidence.
 // The ownership read profile is explicit; offline replay has no source flags.
 func ownershipFollowup(args []string, offline bool, stdout, stderr io.Writer) int {
+	return linkedFollowup(args, offline, false, stdout, stderr)
+}
+
+func serviceTopologyFollowup(args []string, offline bool, stdout, stderr io.Writer) int {
+	return linkedFollowup(args, offline, true, stdout, stderr)
+}
+
+func linkedFollowup(args []string, offline, service bool, stdout, stderr io.Writer) int {
 	name := "followup-alert-ownership"
 	if offline {
 		name = "verify-alert-ownership-followup"
+	}
+	if service {
+		name = "followup-alert-service"
+		if offline {
+			name = "verify-alert-service-topology"
+		}
 	}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -34,9 +48,22 @@ func ownershipFollowup(args []string, offline bool, stdout, stderr io.Writer) in
 	flags.StringVar(&target.Namespace, "namespace", "", "operator namespace")
 	flags.StringVar(&target.Deployment, "deployment", "", "operator Deployment")
 	var reportFile, kube, tokenPath, caPath *string
+	var ownerFile, selectorText *string
+	var serviceProfile observe.ServiceEndpointsConfig
+	if service {
+		ownerFile = flags.String("ownership", "", "canonical ownership follow-up")
+		flags.StringVar(&serviceProfile.Target.Name, "service", "", "operator-selected Service")
+		flags.StringVar(&serviceProfile.Target.UID, "service-uid", "", "independently selected Service UID")
+		flags.IntVar(&serviceProfile.ExpectedTargetPort, "expected-target-port", 0, "operator-approved numeric targetPort")
+		selectorText = flags.String("expected-selector", "", "operator-approved key=value selector")
+	}
 	var timeout *time.Duration
 	if offline {
-		reportFile = flags.String("ownership", "", "canonical ownership follow-up")
+		if service {
+			reportFile = flags.String("service-topology", "", "canonical Service topology report")
+		} else {
+			reportFile = flags.String("ownership", "", "canonical ownership follow-up")
+		}
 	} else {
 		kube = flags.String("kube-api", "", "operator Kubernetes endpoint")
 		tokenPath = flags.String("kube-token-file", "", "read-only token")
@@ -47,6 +74,14 @@ func ownershipFollowup(args []string, offline bool, stdout, stderr io.Writer) in
 		strings.TrimSpace(*query) == "" || len(*query) > 512 || target.Cluster == "" || target.Namespace == "" || target.Deployment == "" ||
 		(offline && *reportFile == "") || (!offline && (*kube == "" || *timeout <= 0 || *timeout > 30*time.Second)) {
 		return 2
+	}
+	if service {
+		var err error
+		serviceProfile.Target.Namespace = target.Namespace
+		serviceProfile.ExpectedSelector, err = parseExpectedSelector(*selectorText)
+		if err != nil || *ownerFile == "" || serviceProfile.Target.Name == "" || serviceProfile.Target.UID == "" || serviceProfile.ExpectedTargetPort < 1 || serviceProfile.ExpectedTargetPort > 65535 {
+			return 2
+		}
 	}
 	raw, err := boundedAlertFile(*alertFile, alertintake.MaxAlertBytes)
 	if err != nil {
@@ -69,6 +104,36 @@ func ownershipFollowup(args []string, offline bool, stdout, stderr io.Writer) in
 		return alertEvidenceUnknown(stderr, "invalid readiness parent")
 	}
 	var o observe.OwnershipFollowup
+	if service {
+		if readCanonicalFollowup(*ownerFile, &o) != nil || observe.VerifyOwnershipFollowup(a, r, o) != nil {
+			return alertEvidenceUnknown(stderr, "invalid ownership parent")
+		}
+		var v observe.ServiceTopologyFollowup
+		if offline {
+			if readCanonicalFollowup(*reportFile, &v) != nil || observe.VerifyServiceTopology(a, r, o, serviceProfile, v) != nil {
+				return alertEvidenceUnknown(stderr, "Service topology binding rejected")
+			}
+		} else {
+			token, hc, err := sourceAccess(*tokenPath, *caPath, *timeout)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 2
+			}
+			serviceProfile.KubernetesURL = *kube
+			serviceProfile.BearerToken = token
+			serviceProfile.Client = hc
+			ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+			defer cancel()
+			v, err = observe.CollectServiceTopology(ctx, serviceProfile, a, r, o)
+			if err != nil {
+				return alertEvidenceUnknown(stderr, "Service topology source unavailable, ineligible or changed")
+			}
+		}
+		if json.NewEncoder(stdout).Encode(v) != nil {
+			return 1
+		}
+		return 0
+	}
 	if offline {
 		if readCanonicalFollowup(*reportFile, &o) != nil || observe.VerifyOwnershipFollowup(a, r, o) != nil {
 			return alertEvidenceUnknown(stderr, "ownership binding rejected")

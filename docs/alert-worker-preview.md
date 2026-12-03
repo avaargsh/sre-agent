@@ -180,3 +180,63 @@ the redacted chain/digests using separate lab-admin GET snapshots.
 independently replays both artifacts. Neither this lab nor the receipt can
 establish workload data-plane behavior (no kubelet/controller manager),
 source authenticity, verified cause/recovery, or permission to execute.
+
+### Optional Service routing-object topology observation (fourth-round CLI)
+
+The verified ownership chains do not prove which Service routes to those Pods.
+For the same fresh alert evidence and prior ownership JSON, an operator may
+supply an independently selected Service UID, numeric targetPort and selector.
+Apply the additional namespace-scoped
+`demo/go-observe/sre-agent-service-topology-rbac.yaml` only where appropriate,
+alongside the base and ownership readers. It grants Service GET and EndpointSlice
+LIST, not Service/EndpointSlice writes, EndpointSlice GET, Secrets or cross-namespace
+access. Namespace RBAC does not restrict list contents by label.
+
+```bash
+sre-agent followup-alert-service \
+  --alert-file "$RESULT/alert.json" --plan "$RESULT/plan.json" \
+  --bundle "$RESULT/evidence.json" --followup "$RESULT/readiness-followup.json" \
+  --ownership ownership.json \
+  --cluster lab-a --namespace golden-demo --deployment checkout-api \
+  --service checkout-api --service-uid "$SERVICE_UID" \
+  --expected-selector app=checkout-api --expected-target-port 8080 \
+  --expected-query "$QUERY" --kube-api "$KUBE_API" \
+  --ca-file "$CA_FILE" --kube-token-file "$TOKEN_FILE" > service-topology.json
+
+sre-agent verify-alert-service-topology \
+  --alert-file "$RESULT/alert.json" --plan "$RESULT/plan.json" \
+  --bundle "$RESULT/evidence.json" --followup "$RESULT/readiness-followup.json" \
+  --ownership ownership.json --service-topology service-topology.json \
+  --cluster lab-a --namespace golden-demo --deployment checkout-api \
+  --service checkout-api --service-uid "$SERVICE_UID" \
+  --expected-selector app=checkout-api --expected-target-port 8080 --expected-query "$QUERY"
+```
+
+Keep the two additional JSON files outside the immutable worker v3 result.
+The initial version accepts only ordinary single-stack IPv4 ClusterIP, one
+TCP port, a selector equal to the pinned Deployment selector, one matching
+endpoint/Pod and one controller Service owner per slice. The already reviewed
+Service capture verifies stable Service GET/LIST/GET, current configuration,
+complete list, and endpoint readiness. The collector then re-GETs the exact
+pinned Deployment, unique ReplicaSets, and Pods and compares the source
+digests and owner chain. It matches EndpointSlice targetRef UID/name/namespace,
+address to the single pinned PodIP, port name/protocol/targetPort, selector,
+and readiness to the previous Pod state. Up to 20 GET/LIST requests total
+(3 Service/EndpointSlice reads plus 1 Deployment, 8 ReplicaSets, and 8 Pods);
+the original two-minute window and 15s default/30s maximum deadline apply.
+Unmatched, duplicated, missing, multi-stack, terminating or ambiguous
+targets, changed resource versions/digests, or lack of permission return UNKNOWN.
+Only link identities, resource versions, address digests and source hashes
+are exported, not raw Pod or Service bytes. Address hashes are not a secrecy
+guarantee. Offline native verification can check the binding, not authenticate
+the original source bytes. Neither observed zero-ready endpoints nor the
+checked graph independently demonstrates network reachability or root cause.
+
+The isolated control-plane producer test uses **operator-authored** Service,
+EndpointSlice, PodIP and Ready conditions (no controller, kubelet or dataplane).
+The independent lab verifier checks the actual Service GET and exact-RV
+EndpointSlice LIST snapshots against the ownership snapshots and the new
+report: `verify_alert_service_proof.py --parent <readiness-proof> --ownership
+<ownership-proof> --proof <service-proof> --native-cli <exact-cli>
+--expected-sha <sha>`. All source/causal/recovery/action authority claims
+remain false; no Worker v3 or RCA contract is changed.

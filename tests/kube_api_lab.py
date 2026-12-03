@@ -167,6 +167,74 @@ class KubeLab:
             files[f"replicaset-{i}.json"] = self.admin_request("GET", f"/apis/apps/v1/namespaces/{NS}/replicasets/" + rs)
         return files
 
+    def attach_service_topology(self, repo):
+        """Operator-authored Service/EndpointSlice fixture; no controller or network."""
+        service_base = f"/api/v1/namespaces/{NS}/services"
+        slice_base = f"/apis/discovery.k8s.io/v1/namespaces/{NS}/endpointslices"
+        svc = json.loads(self.admin_request("POST", service_base, {
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "checkout-api"},
+            "spec": {"type": "ClusterIP", "selector": {"app": "checkout-api"},
+                     "ports": [{"name": "http", "port": 80, "targetPort": 8080, "protocol": "TCP"}]}
+        }))
+        self.service_uid = svc["metadata"]["uid"]
+        self.service_path = service_base + "/checkout-api"
+        self.slice_path = slice_base + "/checkout-fixture"
+        self.slice_list_path = slice_base + "?" + urlencode({"labelSelector": "kubernetes.io/service-name=checkout-api", "limit": 129})
+        endpoints = []
+        for i in range(2):
+            name = f"checkout-fixture-{i}"
+            ip = f"10.244.0.{i+2}"
+            self.admin_request("PATCH", PODS + "/" + name + "/status",
+                               {"status": {"podIP": ip, "podIPs": [{"ip": ip}]}}, patch=True)
+            pod = json.loads(self.admin_request("GET", PODS + "/" + name))
+            endpoints.append({"addresses": [ip], "conditions": {"ready": True, "serving": True, "terminating": False},
+                              "targetRef": {"apiVersion": "v1", "kind": "Pod", "namespace": NS,
+                                            "name": name, "uid": pod["metadata"]["uid"]}})
+        self.admin_request("POST", slice_base, {
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {"name": "checkout-fixture", "labels": {"kubernetes.io/service-name": "checkout-api",
+                           "endpointslice.kubernetes.io/managed-by": "sre-lab-fixture"},
+                         "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "checkout-api",
+                                              "uid": self.service_uid, "controller": True}]},
+            "addressType": "IPv4", "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+            "endpoints": endpoints
+        })
+        codes = {}
+        def check(rows):
+            for name, method, path, obj, expected in rows:
+                code, _ = self.request(method, path, token=self.reader, obj=obj, patch=method == "PATCH")
+                assert code == expected, (name, code)
+                codes[name] = code
+        check([("base_service_get", "GET", self.service_path, None, 403),
+               ("base_slice_list", "GET", self.slice_list_path, None, 403)])
+        self.kube("apply", "-f", str(repo / "demo/go-observe/sre-agent-service-topology-rbac.yaml"))
+        check([("service_get", "GET", self.service_path, None, 200),
+               ("slice_list", "GET", self.slice_list_path, None, 200),
+               ("service_patch", "PATCH", self.service_path, {"spec": {"selector": {"app": "wrong"}}}, 403),
+               ("slice_patch", "PATCH", self.slice_path, {"metadata": {"labels": {"tamper": "yes"}}}, 403),
+               ("slice_get", "GET", self.slice_path, None, 403),
+               ("cross_namespace", "GET", "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices", None, 403),
+               ("secrets", "GET", f"/api/v1/namespaces/{NS}/secrets", None, 403)])
+        self.service_rbac = json.dumps(codes, sort_keys=True).encode()
+
+    def service_ready(self, ready):
+        if not hasattr(self, "slice_path"):
+            return
+        obj = json.loads(self.admin_request("GET", self.slice_path))
+        for endpoint in obj["endpoints"]:
+            endpoint["conditions"] = {"ready": ready, "serving": ready, "terminating": False}
+        self.admin_request("PATCH", self.slice_path, {"endpoints": obj["endpoints"]}, patch=True)
+
+    def service_snapshots(self, report):
+        # Exact list read at the independently observed collection resourceVersion.
+        # This lets the admin corroborate the source bytes even if unrelated
+        # API resources have moved since the collector's Most Recent list.
+        query = urlencode({"resourceVersion": report["endpoint_slice_list_resource_version"],
+                           "resourceVersionMatch": "Exact"})
+        return {"service.json": self.admin_request("GET", self.service_path),
+                "endpoint-slices.json": self.admin_request("GET", self.slice_list_path + "&" + query),
+                "rbac.json": self.service_rbac}
+
     def prove_rbac(self):
         checks = {
             "read_deployment": (self.reader, "GET", DEPLOY, None, 200),
@@ -219,6 +287,7 @@ class KubeLab:
             for i in range(2):
                 self.pod_status(f"checkout-fixture-{i}", False)
         self.status(0)
+        self.service_ready(False)
         self.snapshot("fault")
 
     def recover(self, mode):
@@ -229,6 +298,7 @@ class KubeLab:
             for i in range(2):
                 self.pod_status(f"checkout-fixture-{i}", True)
         self.status(2)
+        self.service_ready(True)
         self.snapshot("after")
 
 
