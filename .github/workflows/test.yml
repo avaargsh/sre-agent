@@ -44,6 +44,18 @@ jobs:
           name: sre-exact-python-${{ matrix.python-version }}-${{ github.sha }}
           path: ${{ runner.temp }}/sre-exact-python-${{ matrix.python-version }}/
           if-no-files-found: warn
+      - name: Audit exact-checkout fault catalog and synthetic split coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/audit_fault_catalog.py --repo . --expected-sha "${{ github.sha }}" \
+            > "$RUNNER_TEMP/sre-fault-catalog.json"
+      - name: Upload source inventory (not live acceptance)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-fault-catalog-${{ matrix.python-version }}-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-fault-catalog.json
+          if-no-files-found: error
       - name: Build and smoke-test a non-editable wheel
         shell: bash
         run: |

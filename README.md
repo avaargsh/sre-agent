@@ -140,6 +140,13 @@ smoke check. This is a separate CI step after the existing exact-tree
 verification; the exact-tree pytest artifact alone does not prove wheel
 installation success.
 
+## Fault catalog coverage audit
+
+The [17-case development fault catalog](docs/fault-catalog.md) distinguishes
+existing independent Oracle lab harnesses, signal-only capture, synthetic
+episodes, and planned cases. It audits source/dataset coverage without
+running a cluster or claiming live acceptance.
+
 ## Offline evaluation quickstart
 
 From the repository root, use Python 3.11 or later:

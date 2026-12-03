@@ -1,0 +1,137 @@
+"""Source-inventory checks, not a live Kubernetes acceptance suite."""
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "scripts/audit_fault_catalog.py"
+CATALOG = "benchmarks/fault-catalog.json"
+
+
+@pytest.fixture
+def module():
+    spec = importlib.util.spec_from_file_location("audit_fault_catalog", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def staged(tmp_path):
+    data = json.loads((REPO / CATALOG).read_text())
+    paths = {CATALOG, "benchmarks/grpo/diagnostic-pairs-holdout.jsonl",
+             "benchmarks/grpo/synthetic-episodes.jsonl", "cmd/sre-agent/main.go"}
+    for record in data["cases"]:
+        if record["lab"]:
+            paths.update(record["lab"]["scripts"])
+            paths.add(record["lab"]["workflow"])
+    for rel in paths:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / rel, target)
+    return tmp_path, data
+
+
+def rewrite(root, data):
+    (root / CATALOG).write_text(json.dumps(data))
+
+
+def test_inventory_reports_separate_maturity_levels(module):
+    report = module.audit(REPO)
+    assert report["target_count"] == 17
+    assert report["coverage_counts"] == {"oracle_lab": 6, "signal_lab": 1, "synthetic": 7, "planned": 3}
+    assert report["synthetic_holdout_episodes"] == 12
+    assert report["synthetic_training_episodes"] == 1
+    assert report["unassigned_control_episodes"] == ["synthetic-unresolved-001"]
+    assert report["live_acceptance"] == "NOT_ASSESSED"
+    assert report["live_verified_case_count"] is None
+    assert report["production_eligible"] is False
+    assert report["execution_authorized"] is False
+    assert len({r["id"] for r in report["cases"]}) == 17
+    assert all(r["live_acceptance"] == "NOT_ASSESSED" for r in report["cases"])
+    assert len(report["source_sha256"][CATALOG]) == 64
+
+
+@pytest.mark.parametrize("problem", ["duplicate_case", "extra_live_claim", "missing_workflow",
+                                       "wrong_harness", "wrong_marker", "unsafe_path",
+                                       "missing_dataset_family", "duplicated_family", "reclassify"])
+def test_catalog_rejects_unsupported_claims(module, staged, problem):
+    root, data = staged
+    first = data["cases"][0]
+    synthetic = [r for r in data["cases"] if r["coverage"] == "synthetic"]
+    if problem == "duplicate_case":
+        data["cases"][1]["id"] = first["id"]
+    elif problem == "extra_live_claim":
+        first["live_verified"] = True
+    elif problem == "missing_workflow":
+        (root / first["lab"]["workflow"]).unlink()
+    elif problem == "wrong_harness":
+        path = root / first["lab"]["workflow"]
+        path.write_text(path.read_text().replace(first["lab"]["scripts"][0], "demo/fake.sh"))
+    elif problem == "wrong_marker":
+        first["lab"]["markers"][0] = "nonexistent_evidence_marker"
+    elif problem == "unsafe_path":
+        first["lab"]["scripts"][0] = "../run-kind.sh"
+    elif problem == "missing_dataset_family":
+        synthetic[0]["dataset"]["family"] = "fake-family"
+    elif problem == "duplicated_family":
+        synthetic[1]["dataset"] = copy.deepcopy(synthetic[0]["dataset"])
+    elif problem == "reclassify":
+        synthetic[0]["coverage"] = "oracle_lab"
+    rewrite(root, data)
+    with pytest.raises((ValueError, OSError)):
+        module.audit(root)
+
+
+def test_rejects_cross_file_training_holdout_leakage(module, staged):
+    root, _ = staged
+    holdout = root / "benchmarks/grpo/diagnostic-pairs-holdout.jsonl"
+    train = root / "benchmarks/grpo/synthetic-episodes.jsonl"
+    row = json.loads(holdout.read_text().splitlines()[0])
+    row["episode_id"] = "leaked-holdout"
+    row["split"] = "train"
+    train.write_text(train.read_text() + json.dumps(row) + "\n")
+    with pytest.raises(ValueError):
+        module.audit(root)
+
+
+def test_source_cli_human_and_machine_output():
+    for format in ("json", "markdown"):
+        result = subprocess.run([sys.executable, str(SCRIPT), "--repo", str(REPO), "--format", format],
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        if format == "json":
+            assert json.loads(result.stdout)["live_acceptance"] == "NOT_ASSESSED"
+        else:
+            assert "17" in result.stdout and "NOT_ASSESSED" in result.stdout
+            assert "scale-zero" in result.stdout
+
+
+def test_rejects_cross_file_renamed_normalized_observation_leakage(module, staged):
+    root, _ = staged
+    holdout = root / "benchmarks/grpo/diagnostic-pairs-holdout.jsonl"
+    train = root / "benchmarks/grpo/synthetic-episodes.jsonl"
+    row = json.loads(holdout.read_text().splitlines()[0])
+    row.update(episode_id="leaked-with-other-family", fault_family="renamed-family", split="train")
+    train.write_text(train.read_text() + json.dumps(row) + "\n")
+    with pytest.raises(ValueError):
+        module.audit(root)
+
+
+def test_exact_revision_guard_rejects_wrong_checkout():
+    result = subprocess.run([sys.executable, str(SCRIPT), "--repo", str(REPO),
+                             "--expected-sha", "0" * 40], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 3 and not result.stdout and "UNKNOWN" in result.stderr
+
+
+def test_ci_publishes_separate_source_audit():
+    workflow = (REPO / ".github/workflows/test.yml").read_text()
+    assert 'python scripts/audit_fault_catalog.py --repo . --expected-sha "${{ github.sha }}"' in workflow
+    assert 'name: sre-fault-catalog-${{ matrix.python-version }}-${{ github.sha }}' in workflow
+    assert 'Upload source inventory (not live acceptance)' in workflow
