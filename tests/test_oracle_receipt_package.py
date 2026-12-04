@@ -296,3 +296,62 @@ def test_observation_at_import_limit_remains_complete(tmp_path):
     observed = json.loads(output.read_text())["bundle"]["evidence"][1]["observation"]
     assert len(observed) == 4096
     assert json.loads(observed)["backoff_event_uids"] == events
+
+
+def test_maximum_source_contract_round_trip_and_tamper_refusal(tmp_path):
+    from agentic_aiops.grpo_import import import_scenario_episode
+    from agentic_aiops.grpo_training import build_prompt, load_episodes, make_trl_reward, training_rows
+
+    payload = make_receipt()
+    source = tmp_path / "receipt.json"
+    write_receipt(source, payload)
+    baseline = tmp_path / "baseline.json"
+    run(source, baseline)
+    remaining = 4096 - len(json.loads(baseline.read_text())["bundle"]["evidence"][1]["observation"])
+    events = payload["observations"]["during"]["backoff_event_uids"]
+    while remaining > 131:
+        events.append(f"ev-{len(events):03d}-".ljust(128, "x"))
+        remaining -= 131
+    assert remaining >= 4
+    events.append("z" * (remaining - 3))
+    write_receipt(source, payload)
+    scenario = tmp_path / "scenario.json"
+    case_id = "a" * 96
+    package = run(source, scenario, case_id)
+    observation = json.loads(scenario.read_text())["bundle"]["evidence"][1]["observation"]
+    assert len(observation) == 4096
+    approval = {
+        "schema_version": "sre.grpo.import-approval/v1",
+        "case_id": case_id,
+        "episode_id": "held-out-crashloop-001",
+        "fault_family": "crashloop-sentinel",
+        "split": "test",
+        "source_sha256": package["scenario_sha256"],
+        "evidence_tools": {f"ev-{phase}": "kubernetes.get_pods" for phase in ("before", "during", "after")},
+        "oracle": {"answerable": True, "root_cause_id": "controlled_crashloop",
+                   "required_evidence_ids": ["ev-during"]},
+    }
+    approval_path = tmp_path / "approval.json"
+    approval_sha = write_receipt(approval_path, approval)
+    episode_path = tmp_path / "episode.jsonl"
+    receipt = import_scenario_episode(scenario, approval_path, expected_approval_sha256=approval_sha,
+                                      output=episode_path)
+    episode, = load_episodes(episode_path)
+    assert episode.observations[1].text == observation
+    assert json.loads(episode.observations[1].text)["backoff_event_uids"] == events
+    assert receipt["independent_issuer_verified"] is False
+    assert observation in build_prompt(episode)
+    assert "controlled_crashloop" not in build_prompt(episode)
+    assert training_rows([episode]) == []
+    with pytest.raises(ValueError, match="at least one train episode"):
+        make_trl_reward([episode])
+
+    # Preserve the exact approved content; a changed source must never publish.
+    original = episode_path.read_bytes()
+    scenario.write_bytes(scenario.read_bytes() + b" ")
+    rejected = tmp_path / "rejected.jsonl"
+    with pytest.raises(ValueError, match="source_sha256 mismatch"):
+        import_scenario_episode(scenario, approval_path, expected_approval_sha256=approval_sha,
+                                output=rejected)
+    assert not rejected.exists()
+    assert episode_path.read_bytes() == original
