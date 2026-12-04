@@ -53,7 +53,7 @@ def rewrite(root, data):
 def test_inventory_reports_separate_maturity_levels(module):
     report = module.audit(REPO)
     assert report["target_count"] == 17
-    assert report["coverage_counts"] == {"oracle_lab": 12, "signal_lab": 0, "synthetic": 2, "planned": 3}
+    assert report["coverage_counts"] == {"oracle_lab": 13, "signal_lab": 0, "synthetic": 2, "planned": 2}
     assert report["synthetic_holdout_episodes"] == 12
     assert report["synthetic_training_episodes"] == 1
     assert report["unassigned_control_episodes"] == ["synthetic-unresolved-001"]
@@ -236,5 +236,35 @@ def test_memory_lab_source_gate(module, staged, mutation):
         else:
             text = text.replace("python3 demo/go-observe/pod-crashloop-oracle.py verify", "# python3 demo/go-observe/pod-crashloop-oracle.py verify")
         path.write_text(text)
+    with pytest.raises((ValueError, OSError)):
+        module.audit(root)
+
+
+def test_liveness_lab_has_no_training_claim(module):
+    report = module.audit(REPO)
+    row = next(r for r in report["cases"] if r["id"] == "liveness-restart-storm")
+    assert row["coverage"] == "oracle_lab"
+    assert row["dataset"] is None and row["episode_ids"] == []
+    assert row["live_acceptance"] == "NOT_ASSESSED"
+    assert row["lab"]["fixture"] in report["source_sha256"]
+
+
+@pytest.mark.parametrize("mutation", ["missing_fixture", "wrong_mode", "missing_replay", "missing_stable_capture"])
+def test_liveness_source_gate(module, staged, mutation):
+    root, data = staged
+    row = next(r for r in data["cases"] if r["id"] == "liveness-restart-storm")
+    if mutation == "missing_fixture":
+        (root / row["lab"]["fixture"]).unlink()
+    elif mutation == "missing_stable_capture":
+        path = root / row["lab"]["scripts"][0]
+        path.write_text(path.read_text().replace("capture_phase stable", "capture_phase after"))
+    else:
+        path = root / row["lab"]["workflow"]
+        value = path.read_text()
+        if mutation == "wrong_mode":
+            value = value.replace("POD_LIFECYCLE_SCENARIO: liveness", "POD_LIFECYCLE_SCENARIO: crashloop")
+        else:
+            value = value.replace("verify --scenario liveness", "verify --scenario crashloop")
+        path.write_text(value)
     with pytest.raises((ValueError, OSError)):
         module.audit(root)

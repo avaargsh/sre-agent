@@ -407,10 +407,32 @@
       "id": "liveness-restart-storm",
       "title": "Liveness probe restart storm",
       "mechanism": "Liveness probe repeatedly kills an otherwise running container.",
-      "coverage": "planned",
-      "lab": null,
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-liveness-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-crashloop-kind.sh"
+        ],
+        "markers": [
+          "capture_phase before",
+          "capture_phase injected",
+          "capture_phase during",
+          "capture_phase after",
+          "capture_phase stable",
+          "MATCHED_CONTROLLED_LIVENESS_RESTART_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-crashloop-oracle.py",
+        "fixture": "demo/go-observe/pod-liveness-fixtures.yaml",
+        "lifecycle_scenario": "liveness"
+      },
       "dataset": null,
-      "next_gate": "Distinguish liveness from readiness and generic crashes using probe-specific events and independent restart/recovery."
+      "next_gate": "Run exact disposable Kind liveness workflow: same original app serves HTTP while /livez is 503, at least two kubelet probe-specific Killing events and restarts, BackOff with clean SIGTERM exit, restored liveness and unchanged recovery container after stability interval; independently replay downloaded evidence."
     }
   ]
 }

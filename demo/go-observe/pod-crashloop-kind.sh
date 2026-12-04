@@ -14,6 +14,11 @@ case "$scenario" in
     reader=memory-reader; fixture=demo/go-observe/pod-memory-fixtures.yaml
     sentinel=/control/oom; body=sre-memory-ok
     verdict=MATCHED_CONTROLLED_MEMORY_LIMIT_RECOVERY ;;
+  liveness)
+    cluster=sre-pod-liveness; ns=sre-liveness-lab; pod=recoverable-liveness
+    reader=liveness-reader; fixture=demo/go-observe/pod-liveness-fixtures.yaml
+    sentinel=/control/liveness; body=sre-liveness-ok
+    verdict=MATCHED_CONTROLLED_LIVENESS_RESTART_RECOVERY ;;
   *) echo 'UNKNOWN: unsupported disposable lifecycle scenario' >&2; exit 2 ;;
 esac
 context=kind-$cluster
@@ -96,13 +101,24 @@ probe() {
     if body=$(wget -q -T 2 -O - http://127.0.0.1:8080/); then
       test "$body" = "$2"
       echo probe=ok
+      if [ "$3" = liveness ]; then
+        if status=$(wget -S -T 2 -O - http://127.0.0.1:8080/livez 2>&1); then
+          printf "%s\n" "$status" | grep -Eq "HTTP/1\.[01] 200([[:space:]]|$)"
+          echo livez=200
+        else
+          printf "%s\n" "$status" | grep -Eq "HTTP/1\.[01] 503([[:space:]]|$)"
+          echo livez=503
+        fi
+      fi
     else
       echo probe=unreachable
+      if [ "$3" = liveness ]; then echo livez=unreachable; fi
     fi
-  ' sh "$sentinel" "$body"
+  ' sh "$sentinel" "$body" "$scenario"
 }
 capture_phase() {
   local phase=$1 candidate="$work/candidate" pin deadline=$((SECONDS + 360))
+  if [[ "$phase" = injected ]]; then deadline=$((SECONDS + 15)); fi
   # Backoff transitions are short at first; bound polling, never accept a
   # partially collected or changed Pod, and preserve only completed phases.
   while (( SECONDS < deadline )); do
@@ -129,9 +145,20 @@ capture_phase() {
 
 capture_phase before
 witness touch "$sentinel"
+if [[ "$scenario" = liveness ]]; then
+  # Capture the first failed liveness response while the original app remains
+  # Ready and still serves normal traffic. Never substitute later restarts.
+  capture_phase injected
+fi
 capture_phase during
 witness rm "$sentinel"
 capture_phase after
+if [[ "$scenario" = liveness ]]; then
+  # Longer than the 3 x 5s failure threshold. Replay verifies identical
+  # container identity, restart count and liveness Event counters.
+  sleep 20
+  capture_phase stable
+fi
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test -z "$(git status --porcelain --untracked-files=normal)"
 # Independently replay original source snapshots and the native diagnostic

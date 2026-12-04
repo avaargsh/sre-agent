@@ -10,7 +10,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 CASES = [('go-invalid-config-kind.yml', 'config-lab', 'invalid-config-proof'),
          ('go-wrong-port-kind.yml', 'wrong-port', 'wrong-port-proof'),
-         ('go-pod-memory-kind.yml', 'memory-lab', 'memory-proof')]
+         ('go-pod-memory-kind.yml', 'memory-lab', 'memory-proof'),
+         ('go-pod-liveness-kind.yml', 'liveness-lab', 'liveness-proof')]
 
 
 def block(text, name):

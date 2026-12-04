@@ -31,12 +31,12 @@ fault injection, model inference, training or write authority.
 
 | Source coverage | Cases | What exists |
 | --- | ---: | --- |
-| `oracle_lab` | 12 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding, wrong readiness probe port rollout, invalid application configuration with replacement Pods, bounded same-Pod container memory-limit OOM |
+| `oracle_lab` | 13 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding, wrong readiness probe port rollout, invalid application configuration with replacement Pods, bounded same-Pod container memory-limit OOM, controlled liveness-probe restart storm |
 | `signal_lab` | 0 | No current signal-only case; the CrashLoop case now has an independent Oracle harness |
 | `synthetic` | 2 | Two paired test-only families; the synthetic OOM training family is retained alongside its new lab source |
-| `planned` | 3 | Container creation error, node disk pressure and liveness restart storm |
+| `planned` | 2 | Container creation error and node disk pressure |
 
-Eleven Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
+Twelve Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
 case has paired healthy and faulty clients rather than same-client recovery.
 An executable script may still fail in a real cluster. The audit deliberately
 reports `live_acceptance: NOT_ASSESSED` and `live_verified_case_count: null`,
@@ -253,3 +253,27 @@ Local subprocess RLIMIT_AS checks and synthetic native replay are not cgroup
 or kubelet OOM evidence. Real Kind execution and cross-runner proof have not
 yet been verified. The existing OOM Episode stays synthetic training only;
 this lab receipt is not automatically a training admission or production claim.
+
+
+## Liveness-induced restart storm (source harness)
+
+The separate `go-pod-liveness-kind` workflow runs only in the named disposable
+Kind cluster. The bounded app serves normal HTTP even when its dedicated
+`/livez` endpoint returns 503. Readiness checks the normal application path;
+the sentinel never terminates the process. The app handles an external SIGTERM
+with exit 0, distinct from crashes or OOMKilled. The independent Oracle requires
+five captured phases: healthy baseline; original still-Ready app with failed
+liveness and healthy business HTTP; at least two restarts with kubelet's
+probe-specific Unhealthy and Killing events, BackOff and failed app HTTP;
+replacement Ready app with both probes restored; and a stable recovery
+observation using the same container and unchanged restart and Event counts.
+The producer waits 20 seconds between the final two observations. Offline
+replay verifies their contents, not the authenticity of elapsed time.
+
+The observer has named-Pod GET only; the admin-only witness reads Events and
+controls the sentinel, and the workload has no mounted service-account token.
+Raw evidence and native Pod reports are bound to the same Pod UID, unchanged
+resource spec, immutable image IDs and stable witness. A separate runner pins
+and replays the artifact; no evidence is admitted to training solely by this
+source inventory. Local HTTP, admission and synthetic replay tests are not
+real kubelet probe-triggered restarts. Real Kind acceptance remains required.
