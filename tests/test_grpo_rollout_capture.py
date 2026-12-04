@@ -456,7 +456,7 @@ def test_capture_manifest_binds_the_verified_independent_training_admission(tmp_
     from agentic_aiops.grpo_training import load_episodes
 
     dataset, pinned = dataset_file(tmp_path)
-    episode, = load_episodes(dataset)
+    episode = next(ep for ep in load_episodes(dataset) if ep.split == "train")
     admission = {
         "schema_version": "sre.grpo.training-admission/v1",
         "status": "TRAINING_ADMISSION_AUTHORIZED",
@@ -506,7 +506,7 @@ def test_capture_rejects_unbound_training_admission_before_sampler(tmp_path, mut
     from agentic_aiops.grpo_training import load_episodes
 
     dataset, pinned = dataset_file(tmp_path)
-    episode, = load_episodes(dataset)
+    episode = next(ep for ep in load_episodes(dataset) if ep.split == "train")
     admission = {
         "schema_version": "sre.grpo.training-admission/v1",
         "status": "TRAINING_ADMISSION_AUTHORIZED",

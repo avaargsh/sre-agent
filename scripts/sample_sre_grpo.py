@@ -143,6 +143,7 @@ def main() -> int:
             model=args.model, model_revision=args.revision,
             group_size=args.num_generations,
             seed=args.seed, max_new_tokens=args.max_new_tokens,
+            training_admission=admission,
         )
     except (OSError, ValueError) as exc:
         print(f"UNKNOWN: rollout capture rejected: {exc}", file=sys.stderr)
