@@ -228,3 +228,71 @@ def test_rejects_non_string_during_container_identity(tmp_path):
     write_receipt(source, payload)
     with pytest.raises(ValueError, match="app_container_id"):
         run(source, tmp_path / "out.json")
+
+
+@pytest.mark.parametrize("size", [97, 128])
+def test_case_id_must_fit_import_contract_before_publication(tmp_path, size):
+    source = tmp_path / "receipt.json"
+    write_receipt(source, make_receipt())
+    output = tmp_path / "scenario.json"
+    with pytest.raises(ValueError, match="case_id"):
+        run(source, output, "a" * size)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("phase", ["during", "after"])
+def test_observation_must_fit_import_contract_before_publication(tmp_path, phase):
+    payload = make_receipt()
+    payload["observations"][phase]["backoff_event_uids"] = [
+        f"event-{i:03d}-" + "x" * 100 for i in range(40)
+    ]
+    source = tmp_path / "receipt.json"
+    write_receipt(source, payload)
+    output = tmp_path / "scenario.json"
+    with pytest.raises(ValueError, match="observation"):
+        run(source, output)
+    assert not output.exists()
+
+
+def test_escaped_unicode_must_fit_serialized_observation_budget(tmp_path):
+    payload = make_receipt()
+    for item in payload["observations"].values():
+        item["witness_container_id"] = "\U0001f600" * 300
+    source = tmp_path / "receipt.json"
+    write_receipt(source, payload)
+    output = tmp_path / "scenario.json"
+    with pytest.raises(ValueError, match="observation"):
+        run(source, output)
+    assert not output.exists()
+
+
+def test_case_id_at_import_limit_remains_accepted(tmp_path):
+    source = tmp_path / "receipt.json"
+    write_receipt(source, make_receipt())
+    output = tmp_path / "scenario.json"
+    case_id = "a" * 96
+    run(source, output, case_id)
+    assert json.loads(output.read_text())["case_id"] == case_id
+
+
+def test_observation_at_import_limit_remains_complete(tmp_path):
+    payload = make_receipt()
+    source = tmp_path / "receipt.json"
+    write_receipt(source, payload)
+    baseline = tmp_path / "baseline.json"
+    run(source, baseline)
+    observation = json.loads(baseline.read_text())["bundle"]["evidence"][1]["observation"]
+    remaining = 4096 - len(observation)
+    events = payload["observations"]["during"]["backoff_event_uids"]
+    # Every added JSON string costs three characters for comma and quotes.
+    while remaining > 131:
+        events.append(f"ev-{len(events):03d}-".ljust(128, "x"))
+        remaining -= 131
+    assert remaining >= 4
+    events.append("z" * (remaining - 3))
+    write_receipt(source, payload)
+    output = tmp_path / "scenario.json"
+    run(source, output)
+    observed = json.loads(output.read_text())["bundle"]["evidence"][1]["observation"]
+    assert len(observed) == 4096
+    assert json.loads(observed)["backoff_event_uids"] == events

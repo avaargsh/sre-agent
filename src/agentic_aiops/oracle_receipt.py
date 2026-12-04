@@ -17,6 +17,9 @@ from typing import Any
 
 _MAX_RECEIPT_BYTES = 256 * 1024
 _MAX_SCENARIO_BYTES = 512 * 1024
+# Match the downstream GRPO import contract; event UIDs retain their own bound.
+_MAX_OBSERVATION_CHARS = 4096
+_CASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _GIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -191,7 +194,7 @@ def package_crashloop_receipt(
     The receipt's own flags are required to remain explicitly untrusted.
     A separate reviewer must author and out-of-band pin import approval.
     """
-    if type(case_id) is not str or not _ID.fullmatch(case_id):
+    if type(case_id) is not str or not _CASE_ID.fullmatch(case_id):
         raise ValueError("invalid case_id")
     raw, parsed = _read_receipt(receipt_file)
     checked = _validate_receipt(parsed)
@@ -209,10 +212,13 @@ def package_crashloop_receipt(
             "spec_sha256": item["spec_sha256"],
             "source_file_sha256": item["sha256"],
         }
+        observation = json.dumps(frozen, sort_keys=True, separators=(",", ":"))
+        if len(observation) > _MAX_OBSERVATION_CHARS:
+            raise ValueError(f"{phase} observation exceeds GRPO import character limit")
         observations.append({
             "evidence_id": f"ev-{phase}",
             "source": "kubernetes",
-            "observation": json.dumps(frozen, sort_keys=True, separators=(",", ":")),
+            "observation": observation,
         })
 
     scenario = {
