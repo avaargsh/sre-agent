@@ -1,10 +1,15 @@
 from __future__ import annotations
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 import pytest
 from agentic_aiops.grpo_dataset_audit import audit_dataset_separation
 from agentic_aiops.grpo_dataset_provenance import build_dataset_provenance
+
+ROOT = Path(__file__).resolve().parents[1]
 
 def episode(episode_id, family, split, suffix):
     return {
@@ -151,3 +156,23 @@ def test_manifest_rejects_unknown_receipt_fields(tmp_path):
     receipt_file.write_text(json.dumps(receipts[0], sort_keys=True) + "\n")
     with pytest.raises(ValueError, match="fields"):
         build(dataset, receipt_file, tmp_path / "provenance.json", "train")
+
+def test_cli_emits_manifest_receipt_for_exact_pinned_inputs(tmp_path):
+    dataset, receipts_file, _ = write_inputs(
+        tmp_path, [episode("cli-episode", "cli-family", "train", "cli")]
+    )
+    output = tmp_path / "cli-provenance.json"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    command = [
+        sys.executable, str(ROOT / "scripts/build_grpo_dataset_provenance.py"),
+        "--dataset", str(dataset), "--receipts", str(receipts_file),
+        "--expected-dataset-sha256", hashlib.sha256(dataset.read_bytes()).hexdigest(),
+        "--expected-receipts-sha256", hashlib.sha256(receipts_file.read_bytes()).hexdigest(),
+        "--split", "train", "--output", str(output),
+    ]
+    result = subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["episode_count"] == 1
+    assert receipt["manifest_sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
