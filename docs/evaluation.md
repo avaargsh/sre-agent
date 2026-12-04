@@ -194,3 +194,48 @@ to train: a caller with access to private Oracle files or a manually
 relabelled Episode can bypass split metadata. Keep holdout data outside
 the trainer process, verify independently pinned split manifests, and
 review source provenance. No optimizer run or model result is implied.
+
+## Controlled CrashLoop Oracle receipt to GRPO source scenario
+
+The CrashLoop lab Oracle writes a `sre.crashloop-lab/v1` receipt. Package
+that receipt into an **unreviewed source scenario** before a data owner
+creates the separate import-approval manifest:
+
+```bash
+PYTHONPATH=src python scripts/package_sre_oracle_receipt.py \
+  --receipt /path/to/sre-crashloop-proof/receipt.json \
+  --case-id crashloop-case-001 \
+  --output /tmp/crashloop-source-scenario.json
+sha256sum /tmp/crashloop-source-scenario.json
+```
+
+The package contains before/during/after Kubernetes observations and preserves
+the receipt SHA-256, checkout SHA and per-phase source-file SHA-256 values.
+It rejects unexpected receipt schemas/fields, invalid attestation flags,
+changed witness identity, changed Pod spec, non-monotonic restart progression,
+missing kubelet BackOff evidence, duplicate JSON keys, symlink inputs and
+existing output paths. It never copies the receipt verdict into the source
+scenario, generates an Oracle label, or creates an approval manifest.
+
+A data owner must independently inspect the original receipt and evidence,
+author `sre.grpo.import-approval/v1` with the selected `fault_family`,
+`split`, `evidence_tools` and Oracle fields, and provide the approval SHA-256
+out of band to `scripts/import_sre_episode.py`. The importer reports the
+source as `oracle-lab-unverified`; its issuer and live-fault verification
+flags remain false. The receipt currently does not authenticate the source
+issuer or live cluster execution. Do not treat a packaged receipt as a
+verified production incident or as permission to train.
+
+```bash
+PYTHONPATH=src python scripts/import_sre_episode.py \
+  --scenario /tmp/crashloop-source-scenario.json \
+  --approval /path/to/independently-reviewed-approval.json \
+  --expected-approval-sha256 "$APPROVAL_SHA256" \
+  --output /tmp/crashloop-approved-episode.jsonl
+```
+
+Validate the resulting Episode with the strict loader, then assemble only
+independently reviewed records into a train-only dataset and run the existing
+cross-file separation audit against Validation/Test. This package tool is
+currently specific to the controlled CrashLoop receipt schema; it is not a
+generic adapter for every Oracle lab.

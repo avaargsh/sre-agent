@@ -183,6 +183,8 @@ def import_scenario_episode(
     source_classification = "unclassified"
     if type(metadata) is dict and metadata.get("source") == "synthetic-regression":
         source_classification = "synthetic-regression"
+    elif type(metadata) is dict and metadata.get("source") == "oracle-lab-unverified":
+        source_classification = "oracle-lab-unverified"
     return {
         "schema_version": "sre.grpo.import-receipt/v1",
         "case_id": case_id,
