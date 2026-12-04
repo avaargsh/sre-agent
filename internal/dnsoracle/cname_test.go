@@ -2,9 +2,9 @@ package dnsoracle
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/binary"
 	"encoding/json"
 	"strings"
 	"testing"

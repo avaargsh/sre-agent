@@ -26,8 +26,8 @@ type DNSWireObservation struct {
 	AnswerAddresses []string `json:"answer_addresses"`
 	AnswerMetadataVersion string `json:"answer_metadata_version,omitempty"`
 	AnswerCount int `json:"answer_count,omitempty"`
-	AnswerRecords []dnswire.AnswerRecord `json:"answer_records,omitempty"`
-	CNAMEChain []string `json:"cname_chain,omitempty"`
+	AnswerRecords []dnswire.AnswerRecord `json:"answer_records"`
+	CNAMEChain []string `json:"cname_chain"`
 	ResponseSHA256 string `json:"response_sha256"`
 	ResponseBase64 string `json:"response_base64"`
 	Error string `json:"error"`
