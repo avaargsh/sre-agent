@@ -109,14 +109,14 @@ def log_rows(log, size):
     return [json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant) for line in lines]
 
 
-def wire_result(wire, server):
+def wire_result(wire, server, port=DNS_PORT):
     qid = wire["query_id"]
     require(type(qid) is int and 0 <= qid <= 65535, "invalid client transaction")
     raw = packet(wire["response_base64"])
     rcode, addresses, count, records, chain = probe.parse_dns_response(raw, qid, HOST)
     expected = {
         "schema_version": "sre.dns-wire/v1", "server": server,
-        "server_port": DNS_PORT, "query_id": qid, "query_name": HOST,
+        "server_port": port, "query_id": qid, "query_name": HOST,
         "query_type": "A", "rcode": rcode, "answer_addresses": addresses,
         "response_sha256": hashlib.sha256(raw).hexdigest(),
         "response_base64": base64.b64encode(raw).decode("ascii"),

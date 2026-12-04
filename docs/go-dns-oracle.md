@@ -179,3 +179,37 @@ GitHub, Kind, the admin, the cluster, or time; the v2 receipt explicitly
 records `promotion_status=PENDING_INDEPENDENT_LIVE_ACCEPTANCE` and
 `training_admission_authorized=false`. The existing test-only DNS
 holdout remains unchanged and no Episode is exported or promoted.
+
+### Real CoreDNS component test (no Kubernetes)
+
+An optional loopback-only component runner executes the **actual CoreDNS
+1.11.3 binary** instead of the Python forwarder. Obtain the official binary
+and verify the release archive against the publisher's separate checksum;
+supply the independently selected executable SHA-256 (not a hash obtained
+from an unreviewed executable). Run in a clean exact checkout:
+
+```bash
+sha="$(git rev-parse HEAD)"
+proof_dir="$(mktemp -d)"
+python demo/go-dns/coredns_component.py capture \
+  --binary /verified/coredns --expected-binary-sha256 "$COREDNS_BINARY_SHA256" \
+  --expected-sha "$sha" --out "$proof_dir/proof.json"
+python demo/go-dns/coredns_component.py review \
+  --expected-binary-sha256 "$COREDNS_BINARY_SHA256" --expected-sha "$sha" \
+  --proof "$proof_dir/proof.json" > "$proof_dir/receipt.json"
+SRE_COREDNS_COMPONENT_BIN=/verified/coredns \
+  SRE_COREDNS_COMPONENT_SHA256="$COREDNS_BINARY_SHA256" \
+  python -m unittest discover -s tests -p test_dns_coredns_component.py -v
+```
+
+The runner executes a private copy of the hash-checked executable,
+listens only on dynamically allocated loopback ports, and forwards the
+single test name to the real controlled UDP upstream. It retains Corefile,
+process startup log, binary/version identity, original upstream and client
+DNS packets and HTTP witnesses. Offline replay compares both DNS transaction
+projections, not complete byte equality: CoreDNS may rewrite the ID or
+compression encoding. No cluster DNS or OS resolver configuration changes.
+The receipt verdict `MATCHED_COREDNS_LOOPBACK_EVIDENCE` is not a trusted
+source attestation, a real Kind or Pod data-plane acceptance, production
+causality, training admission, or execution authority. This component
+test does not replace the dedicated Kind producer/replay gate.
