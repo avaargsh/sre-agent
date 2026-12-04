@@ -1,0 +1,92 @@
+"""Exercise the real bounded DNS wire probe against localhost UDP responders."""
+import importlib.util
+import socket
+import struct
+import threading
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).resolve().parents[1] / "demo/go-dns/probe.py"
+SPEC = importlib.util.spec_from_file_location("sre_dns_probe", MODULE_PATH)
+PROBE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PROBE)
+
+
+def response(query, rcode=0, address="10.96.0.88", *, wrong_id=False):
+    ident, _, qd, _, _, _ = struct.unpack("!6H", query[:12])
+    assert qd == 1
+    _, offset = PROBE.decode_name(query, 12)
+    question_end = offset + 4
+    packet = bytearray(query[:12])
+    struct.pack_into("!H", packet, 0, (ident + 1) & 0xFFFF if wrong_id else ident)
+    struct.pack_into("!H", packet, 2, 0x8180 | rcode)
+    struct.pack_into("!H", packet, 4, 1)
+    struct.pack_into("!H", packet, 6, 1 if rcode == 0 and address else 0)
+    packet.extend(query[12:question_end])
+    if rcode == 0 and address:
+        packet.extend(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04")
+        packet.extend(socket.inet_aton(address))
+    return bytes(packet)
+
+
+def serve_once(make):
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+
+    def worker():
+        try:
+            query, peer = server.recvfrom(4096)
+            server.sendto(make(query), peer)
+        finally:
+            server.close()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return port, thread
+
+
+def test_wire_query_preserves_and_verifies_a_answer():
+    port, thread = serve_once(lambda query: response(query))
+    got = PROBE.wire_query("checkout-api.golden-demo.svc.cluster.local", "127.0.0.1", port, 1)
+    thread.join(2)
+    assert got["rcode"] == 0
+    assert got["answer_addresses"] == ["10.96.0.88"]
+    assert len(got["response_sha256"]) == 64
+    assert got["response_base64"]
+    assert got["error"] == ""
+
+
+def test_wire_query_distinguishes_nxdomain_from_transport_failure():
+    port, thread = serve_once(lambda query: response(query, rcode=3, address=""))
+    got = PROBE.wire_query("checkout-api.golden-demo.svc.cluster.local", "127.0.0.1", port, 1)
+    thread.join(2)
+    assert got["rcode"] == 3
+    assert got["answer_addresses"] == []
+    assert got["response_base64"]
+    assert got["error"] == ""
+
+    unused = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    unused.bind(("127.0.0.1", 0))
+    closed_port = unused.getsockname()[1]
+    unused.close()
+    failed = PROBE.wire_query("checkout-api.golden-demo.svc.cluster.local", "127.0.0.1", closed_port, 0.1)
+    assert failed["rcode"] == -1
+    assert failed["response_base64"] == ""
+    assert failed["error"]
+
+
+def test_wire_query_rejects_wrong_transaction_id_and_question():
+    port, thread = serve_once(lambda query: response(query, wrong_id=True))
+    got = PROBE.wire_query("checkout-api.golden-demo.svc.cluster.local", "127.0.0.1", port, 1)
+    thread.join(2)
+    assert got["rcode"] == -1
+    assert got["response_base64"]
+    assert "ID/flags mismatch" in got["error"]
+
+    packet = response(PROBE.encode_dns_query("other.golden-demo.test", 7), wrong_id=False)
+    try:
+        PROBE.parse_dns_response(packet, 7, "checkout-api.golden-demo.svc.cluster.local")
+    except ValueError as exc:
+        assert "question mismatch" in str(exc)
+    else:
+        raise AssertionError("accepted a response for a different DNS question")

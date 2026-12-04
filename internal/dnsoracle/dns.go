@@ -24,6 +24,7 @@ const maxSource=2<<20
 const maxProbe=16<<10
 
 type Probe struct {
+ DNSWire *DNSWireObservation `json:"dns_wire,omitempty"`
  SchemaVersion string `json:"schema_version"`
  Host string `json:"host"`
  ServiceIP string `json:"service_ip"`
@@ -132,6 +133,7 @@ func parseProbe(raw []byte)(Probe,error){
  for _,addr:=range p.DNSAddresses{
   if net.ParseIP(addr)==nil{return Probe{},errors.New("non-IP DNS result")}
  }
+ if err:=validateDNSWire(p);err!=nil{return Probe{},err}
  return p,nil
 }
 // Diagnose sees only one observer-readable probe log, never the operator's
@@ -149,6 +151,14 @@ func Diagnose(raw []byte)(Observation,error){
  if !p.DNSOK&&len(p.DNSAddresses)==0&&p.DNSError!=""&&
   p.NameHTTPStatus==0&&p.DirectHTTPStatus==200{
   classification="DNS_FAILURE_WITH_IP_REACHABLE"
+  if p.DNSWire!=nil && p.DNSWire.ResponseBase64!="" {
+   switch p.DNSWire.RCode {
+   case 3: classification="DNS_NXDOMAIN_WITH_IP_REACHABLE"
+   case 2: classification="DNS_SERVFAIL_WITH_IP_REACHABLE"
+   case 0: classification="DNS_NODATA_WITH_IP_REACHABLE"
+   default: classification="DNS_RCODE_FAILURE_WITH_IP_REACHABLE"
+   }
+  }
  }
  return Observation{SchemaVersion:"sre.dns-observation/v1",
   Classification:classification,Host:p.Host,ServiceIP:p.ServiceIP,Observed:snapshot(raw)},nil

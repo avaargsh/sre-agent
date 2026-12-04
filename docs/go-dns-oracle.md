@@ -38,3 +38,10 @@ The negative cases deliberately forge the classifier label, the observer's targe
 This single known-configuration fault cannot determine whether a production DNS incident stems from CoreDNS, upstream forwarding, local resolver, CNI egress, NetworkPolicy, application caching or other causes. The deterministic Go diagnostic is **not an LLM/GRPO SRE Agent model evaluation**. The test-admin is a trusted lab operator, not a cryptographically authenticated truth authority. SHA-256 only binds local file bytes; it does **not** attest to the source cluster, observation identity, ACP approval or execution epoch. A malicious source controlling all files and digests remains out of scope.
 
 The inference is narrow and fail-closed; no agent-initiated writes, repairs, cross-namespace privileges or production changes. G0/G1/G2a/G2b stacked merge order, independent security review, historic four-repo acceptance and signed evidence remain open. **Keep PR Draft.**
+
+
+## Raw DNS response evidence (v1 probe extension)
+
+The current client-resolver lab now also issues a bounded A/IN UDP query to the first nameserver in the Pod's captured `/etc/resolv.conf`. It records the transaction ID, resolver IP, question name/type, raw response bytes, SHA-256, RCODE and parsed IPv4 answers. The native observer verifies the response transaction, pinned question, packet structure, digest and consistency with the resolver lookup. NXDOMAIN (RCODE 3), SERVFAIL (RCODE 2), NOERROR/NODATA and transport timeout are distinct observations; a missing response is not treated as NXDOMAIN.
+
+This remains a client-resolver experiment. An NXDOMAIN packet proves only the response received by the Pod; it does not identify which upstream component generated it. Attribution to a dedicated upstream server requires a separate upstream query-log witness and an independent same-Pod before/during/after lab. The current scenario does not claim that evidence or a production DNS root cause.
