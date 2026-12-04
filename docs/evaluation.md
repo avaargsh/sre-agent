@@ -126,51 +126,42 @@ unchanged; free-form semantic equivalence is not measured. Later Base,
 SFT and GRPO comparisons must collect real predictions on separately
 pinned, leakage-reviewed holdouts with the same label contract.
 
-## Cross-file train/holdout separation gate
+## Cross-file GRPO dataset release gate
+
+The two-file script `scripts/audit_sre_grpo_dataset_separation.py` remains
+available for a focused Train-versus-one-Holdout check. It is not the final
+three-split release gate.
 
 Before a Base/SFT/GRPO comparison, use
-`scripts/audit_sre_grpo_dataset_separation.py` with two separately pinned
-files. The training file must contain only `train` Episodes; the holdout
-file must contain only the selected `validation` or `test` split. The gate
-rejects cross-file Episode ID collisions, fault-family overlap, and identical
-complete observation sets after case-folding and whitespace normalization.
-It opens regular files without following symlinks and verifies each exact
-byte stream against its externally supplied SHA-256.
+`scripts/build_grpo_dataset_release.py` with separately pinned Train,
+Validation and Test datasets, import-receipt ledgers and provenance manifests.
+The release gate independently re-verifies all three manifests and checks all
+three split pairs for Episode ID, Fault Family, individual observation-content
+and complete evidence-set leakage. The nine input files must be distinct
+regular files; symlink and hard-link inputs are rejected. Evidence matching is
+exact after case-folding and whitespace normalization; semantic near-duplicate
+detection is not claimed.
 
-Example: extract a train-only file from the existing mixed synthetic fixture,
-then audit it against the paired synthetic diagnostic holdout:
+The resulting Unified Dataset Release Receipt is deterministic, create-only
+and independently replayable with
+`scripts/verify_grpo_dataset_release.py`. Its
+`STRUCTURAL_ACCEPTANCE_PENDING_INDEPENDENT_APPROVAL` status is deliberately
+not a training authorization. The importer binds each Episode to an
+out-of-band approval digest, but the release gate does not authenticate the
+approver's identity or reopen the approval files. An independent release
+approval remains mandatory; all training-admission and production flags stay
+false.
 
-```bash
-python - <<'PY'
-import json
-from pathlib import Path
-
-source = Path("benchmarks/grpo/synthetic-episodes.jsonl")
-rows = [
-    row for line in source.read_text(encoding="utf-8").splitlines() if line
-    for row in [json.loads(line)] if row["split"] == "train"
-]
-Path("/tmp/sre-train-only.jsonl").write_text(
-    "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
-    encoding="utf-8",
-)
-PY
-TRAIN_SHA256="$(sha256sum /tmp/sre-train-only.jsonl | cut -d' ' -f1)"
-python scripts/audit_sre_grpo_dataset_separation.py --training-dataset /tmp/sre-train-only.jsonl --expected-training-sha256 "$TRAIN_SHA256" --holdout-dataset benchmarks/grpo/diagnostic-pairs-holdout.jsonl --expected-holdout-sha256 62e9986378bbb3b495b042e9fd092c5df149a942c8eefb9bfdcf06f73a8d794c --holdout-split test
-```
-
-The current fixture audit is expected to report 1 training Episode and 12
-holdout Episodes across 1 and 6 disjoint fault families. One synthetic
-training Episode is only a contract fixture, not a sufficient training
-corpus. The paired holdout is public and synthetic, not blinded and not
-evidence of real Kubernetes faults. The audit detects exact normalized
-evidence-set reuse only; it does not detect semantic paraphrases or prove
-source provenance. All authority and production flags remain false.
-
-Run the focused tests with:
+See [GRPO three-way dataset release gate](grpo-dataset-release-gate.md) for
+the complete build/verify commands, receipt contract and Oracle-to-Importer
+integration boundary. Focused tests:
 
 ```bash
-PYTHONPATH=src python -m pytest -q tests/test_grpo_dataset_audit.py tests/test_grpo_diagnostic_pairs.py
+PYTHONPATH=src python -m pytest -q \
+  tests/test_grpo_dataset_release.py \
+  tests/test_grpo_dataset_audit.py \
+  tests/test_grpo_dataset_provenance.py \
+  tests/test_oracle_receipt_package.py
 ```
 
 ## Train-only TRL reward boundary
