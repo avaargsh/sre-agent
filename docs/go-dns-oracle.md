@@ -92,8 +92,9 @@ The implementation now provides an additional, separately gated experiment:
 ```bash
 kind create cluster --name golden-dns-upstream
 proof_dir="$(mktemp -d)"
-python demo/go-dns/run_kind_upstream.py --out "$proof_dir/proof.json"
-python demo/go-dns/kind_upstream_witness.py --proof "$proof_dir/proof.json" > "$proof_dir/receipt.json"
+sha="$(git rev-parse HEAD)"
+python demo/go-dns/run_kind_upstream.py --expected-sha "$sha" --out "$proof_dir/proof.json"
+python demo/go-dns/kind_upstream_witness.py --expected-sha "$sha" --proof "$proof_dir/proof.json" > "$proof_dir/receipt.json"
 kind delete cluster --name golden-dns-upstream
 ```
 
@@ -138,3 +139,43 @@ receipt explicitly keeps `live_kind_verified=false`,
 acceptance of its artifacts are required before any catalog promotion.
 Local unit tests use labeled synthetic Kubernetes snapshots and real
 loopback sockets for the node implementation; neither is a live Kind run.
+
+
+### Revision- and run-bound evidence delivery
+
+The producer and reviewer now require an independently selected full
+`--expected-sha`. They reject a dirty or untracked checkout, hidden Git index
+flags, a mismatched HEAD, or a checkout that changes during capture/replay.
+The proof destination must be new and outside the checkout; publishing is
+staged, synced and create-only. The proof embeds the actual commit and tree
+plus the selected run ID/attempt (both null for a manual local run).
+
+For hosted CI, both jobs receive `GITHUB_SHA`, `GITHUB_RUN_ID` and
+`GITHUB_RUN_ATTEMPT`. Artifact names include all three; rerun the **entire**
+workflow, not just a failed replay job, to avoid mixing attempts. The
+`sre.kind-upstream-dns-receipt/v2` binds the raw proof digest and source
+revision. The reviewer requires a separately supplied receipt digest and
+compares the delivered receipt byte-for-byte against fresh reconstruction.
+Even recalculating the digest of a forged receipt cannot bypass that check.
+
+To review a downloaded CI artifact in a clean checkout of the independently
+selected exact revision, obtain the run/attempt and receipt SHA-256 from
+the trusted producer run/job output (do not compute the pin from the
+downloaded unreviewed artifact):
+
+```bash
+python demo/go-dns/kind_upstream_witness.py \
+  --expected-sha "$RUN_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+  --proof /delivery/proof.json --receipt /delivery/receipt.json \
+  --expected-receipt-sha256 "$RECEIPT_PIN"
+```
+
+Missing revision metadata, different commit/tree/run/attempt, duplicate
+JSON keys, symlink/nonregular input, wrong pin, forged receipt or altered
+proof are rejected with exit 3 and no success stdout. Legacy unpinned v1
+files are not accepted as delivery evidence. Unit fixtures can still
+exercise the underlying content-only reviewer. Pins do not authenticate
+GitHub, Kind, the admin, the cluster, or time; the v2 receipt explicitly
+records `promotion_status=PENDING_INDEPENDENT_LIVE_ACCEPTANCE` and
+`training_admission_authorized=false`. The existing test-only DNS
+holdout remains unchanged and no Episode is exported or promoted.

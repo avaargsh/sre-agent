@@ -351,7 +351,7 @@
         "kind": "paired_holdout",
         "family": "holdout-upstream-dns"
       },
-      "next_gate": "Reproduce controlled upstream resolver failure with direct-path control and independent recovery."
+      "next_gate": "Execute the dedicated CoreDNS/Kind producer and replay at the exact revision and run attempt; independently accept the original evidence before promotion."
     },
     {
       "id": "pod-memory-limit",

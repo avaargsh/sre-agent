@@ -11,6 +11,8 @@ on:
       - "tests/test_dns_probe_wire.py"
       - "tests/test_dns_upstream_lab.py"
       - "tests/test_dns_kind_upstream.py"
+      - "scripts/verify_exact_tree.py"
+      - "scripts/verify_ci_evidence_bundle.py"
       - "cmd/sre-agent/dns_oracle.go"
       - "cmd/sre-agent/main.go"
       - "demo/go-dns/**"
@@ -22,6 +24,8 @@ on:
       - "tests/test_dns_probe_wire.py"
       - "tests/test_dns_upstream_lab.py"
       - "tests/test_dns_kind_upstream.py"
+      - "scripts/verify_exact_tree.py"
+      - "scripts/verify_ci_evidence_bundle.py"
       - "cmd/sre-agent/dns_oracle.go"
       - "cmd/sre-agent/main.go"
       - "demo/go-dns/**"
@@ -146,8 +150,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/kind-upstream-dns-proof"
-          python demo/go-dns/run_kind_upstream.py --out "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json"
-          python demo/go-dns/kind_upstream_witness.py --proof "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json" > "$RUNNER_TEMP/kind-upstream-dns-proof/receipt.json"
+          python demo/go-dns/run_kind_upstream.py --expected-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --out "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json"
+          python demo/go-dns/kind_upstream_witness.py --expected-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --proof "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json" > "$RUNNER_TEMP/kind-upstream-dns-proof/receipt.json"
       - name: Pin completed producer receipt
         id: pin
         run: |
@@ -159,7 +163,7 @@ jobs:
           printf 'receipt_sha256=%s\n' "$pin" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: kind-upstream-dns-${{ github.sha }}
+          name: kind-upstream-dns-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kind-upstream-dns-proof/
           if-no-files-found: error
 
@@ -174,7 +178,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: kind-upstream-dns-${{ github.sha }}
+          name: kind-upstream-dns-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kind-upstream-dns-proof/
       - name: Independently review frozen Kubernetes and wire witnesses
         env:
@@ -183,13 +187,12 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           receipt="$RUNNER_TEMP/kind-upstream-dns-proof/receipt.json"
-          test -f "$receipt" && test ! -L "$receipt"
-          [[ "$RECEIPT_PIN" =~ ^[0-9a-f]{64}$ ]]
-          test "$(sha256sum "$receipt" | cut -d ' ' -f1)" = "$RECEIPT_PIN"
-          python demo/go-dns/kind_upstream_witness.py --proof "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json" > "$RUNNER_TEMP/kind-upstream-dns-review.json"
-          cmp "$RUNNER_TEMP/kind-upstream-dns-review.json" "$receipt"
+          python demo/go-dns/kind_upstream_witness.py \
+            --expected-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --proof "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json" \
+            --receipt "$receipt" --expected-receipt-sha256 "$RECEIPT_PIN" > "$RUNNER_TEMP/kind-upstream-dns-review.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: kind-upstream-dns-review-${{ github.sha }}
+          name: kind-upstream-dns-review-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kind-upstream-dns-review.json
           if-no-files-found: error

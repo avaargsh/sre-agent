@@ -17,6 +17,7 @@ from io import StringIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "demo/go-dns"))
 try:
+    import kind_upstream_delivery as delivery
     import kind_upstream_node as node
     import kind_upstream_spec as spec
     import kind_upstream_witness as witness
@@ -25,6 +26,8 @@ try:
 finally:
     sys.path.pop(0)
 
+SOURCE = {"git_sha": "a" * 40, "git_tree": "b" * 40, "run_id": "42", "run_attempt": "1"}
+PINS = (SOURCE["git_sha"], SOURCE["run_id"], SOURCE["run_attempt"])
 SERVICE = "10.96.12.34"
 IPS = {name: f"10.244.0.{index+10}" for index, name in enumerate(spec.PODS)}
 
@@ -152,18 +155,174 @@ class KindContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             witness.review(proof)
 
-    def test_cli_receipt_hash_and_failed_output(self):
+    def test_pinned_receipt_and_duplicate_json(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(witness, "revision", return_value=SOURCE):
+            path = Path(directory) / "proof.json"
+            path.write_text(json.dumps({**fixture(), "source_revision": SOURCE}), encoding="utf-8")
+            actual = witness.review_file(path, *PINS)
+            self.assertEqual(actual["proof_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(actual["source_revision"], SOURCE)
+            self.assertFalse(actual["training_admission_authorized"])
+            self.assertEqual(actual["promotion_status"], "PENDING_INDEPENDENT_LIVE_ACCEPTANCE")
+            receipt = path.with_name("receipt.json")
+            receipt.write_bytes(witness.receipt_bytes(actual))
+            pin = hashlib.sha256(receipt.read_bytes()).hexdigest()
+            self.assertEqual(actual, witness.review_file(path, *PINS, receipt=receipt,
+                                                          expected_receipt_sha256=pin))
+            forged = {**actual, "training_admission_authorized": True}
+            receipt.write_bytes(witness.receipt_bytes(forged))
+            with self.assertRaisesRegex(ValueError, "independent hash"):
+                witness.review_file(path, *PINS, receipt=receipt, expected_receipt_sha256=pin)
+            with self.assertRaisesRegex(ValueError, "independent replay"):
+                witness.review_file(path, *PINS, receipt=receipt,
+                                    expected_receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest())
+            path.write_text('{"schema_version":"a","schema_version":"b"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate JSON"):
+                witness.review_file(path, *PINS)
+
+    def test_delivery_rejects_other_commit_attempt_unpinned_and_aliased_artifacts(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory, patch.object(witness, "revision", return_value=SOURCE):
+            path = Path(directory) / "proof.json"
+            for metadata in (None, {**SOURCE, "git_sha": "c"*40}, {**SOURCE, "git_tree": "d"*40},
+                             {**SOURCE, "run_id": "43"}, {**SOURCE, "run_attempt": "2"},
+                             {**SOURCE, "run_attempt": 1}, {**SOURCE, "source_authenticated": True}):
+                proof = fixture()
+                if metadata is not None:
+                    proof["source_revision"] = metadata
+                path.write_text(json.dumps(proof), encoding="utf-8")
+                with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                    witness.review_file(path, *PINS)
+            path.write_text(json.dumps({**fixture(), "source_revision": SOURCE}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                witness.review_file(path, *PINS, expected_receipt_sha256="0"*64)
+            link, fifo = path.with_name("symlink"), path.with_name("fifo")
+            link.symlink_to(path)
+            os.mkfifo(fifo)
+            for alias in (link, fifo):
+                with self.assertRaises((OSError, ValueError)):
+                    witness.review_file(alias, *PINS)
+            extra = {**fixture(), "source_revision": SOURCE, "training_admission_authorized": True}
+            path.write_text(json.dumps(extra), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                witness.review_file(path, *PINS)
+
+
+class DeliveryTests(unittest.TestCase):
+    def test_exact_git_revision_against_real_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args],
+                                               text=True, stderr=subprocess.DEVNULL).strip()
+            git("init")
+            (repo / "tracked").write_text("source")
+            git("add", "tracked")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "fixture")
+            sha, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            self.assertEqual(delivery.revision(sha, "42", "1", repo=repo),
+                             {"git_sha": sha, "git_tree": tree, "run_id": "42", "run_attempt": "1"})
+            self.assertIsNone(delivery.revision(sha, repo=repo)["run_id"])
+            for pins in (("0"*40, "42", "1"), (sha, "42", None),
+                         (sha, "01", "1"), (sha, "42", "0"), (sha, "42", 1)):
+                with self.subTest(pins=pins), self.assertRaises(ValueError):
+                    delivery.revision(*pins, repo=repo)
+            (repo / "tracked").write_text("dirty")
+            with self.assertRaisesRegex(ValueError, "clean"):
+                delivery.revision(sha, repo=repo)
+            git("checkout", "--", "tracked")
+            (repo / "untracked").write_text("unexpected")
+            with self.assertRaisesRegex(ValueError, "clean"):
+                delivery.revision(sha, repo=repo)
+            (repo / "untracked").unlink()
+            for flag in ("assume-unchanged", "skip-worktree"):
+                git("update-index", "--" + flag, "tracked")
+                with self.assertRaisesRegex(ValueError, "clean"):
+                    delivery.revision(sha, repo=repo)
+                git("update-index", "--no-" + flag, "tracked")
+            with self.assertRaises(ValueError):
+                delivery.destination(repo / "proof.json", repo=repo)
+
+    def test_cli_replay_from_clean_checkout_with_external_run_and_receipt_pins(self):
+        # Actual git/CLI processes, with synthetic Kubernetes data in the proof.
+        import shutil
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            lab = repo / "demo/go-dns"
+            lab.mkdir(parents=True)
+            (repo / "scripts").mkdir()
+            (repo / ".gitignore").write_text("__pycache__/\n")
+            for name in (*spec.SCRIPTS, "kind_upstream_delivery.py", "kind_upstream_witness.py"):
+                shutil.copyfile(witness.HERE / name, lab / name)
+            for name in ("verify_exact_tree.py", "verify_ci_evidence_bundle.py"):
+                shutil.copyfile(delivery.REPO / "scripts" / name, repo / "scripts" / name)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args],
+                                               text=True, stderr=subprocess.DEVNULL).strip()
+            git("init")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "fixture")
+            sha = git("rev-parse", "HEAD")
+            source = delivery.revision(sha, "42", "1", repo=repo)
+            proof = root / "proof.json"
+            proof.write_text(json.dumps({**fixture(), "source_revision": source}), encoding="utf-8")
+            command = [sys.executable, str(lab / "kind_upstream_witness.py"),
+                       "--expected-sha", sha, "--run-id", "42", "--run-attempt", "1",
+                       "--proof", str(proof)]
+            def run(args):
+                return subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=15)
+            first = run(command)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertFalse(json.loads(first.stdout)["live_kind_verified"])
+            receipt = root / "receipt.json"
+            receipt.write_text(first.stdout, encoding="utf-8")
+            pinned = command + ["--receipt", str(receipt), "--expected-receipt-sha256",
+                                hashlib.sha256(receipt.read_bytes()).hexdigest()]
+            replay = run(pinned)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertEqual(replay.stdout, first.stdout)
+            wrong_attempt = pinned.copy()
+            wrong_attempt[wrong_attempt.index("--run-attempt") + 1] = "2"
+            failures = [run(wrong_attempt)]
+            (repo / "unexpected").write_text("dirty")
+            failures.append(run(pinned))
+            (repo / "unexpected").unlink()
+            proof.write_text('{"schema_version":"a","schema_version":"b"}', encoding="utf-8")
+            failures.append(run(pinned))
+            for failure in failures:
+                self.assertEqual(failure.returncode, 3, failure.stderr)
+                self.assertEqual(failure.stdout, "")
+                self.assertIn("UNKNOWN:", failure.stderr)
+
+    def test_producer_does_not_capture_or_publish_on_invalid_revision_or_existing_output(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(runner, "capture_named_kind", return_value=fixture()) as capture:
+            path = Path(directory) / "proof.json"
+            with patch.object(runner, "revision", side_effect=ValueError("dirty")):
+                with self.assertRaises(ValueError):
+                    runner.produce(path, *PINS)
+            capture.assert_not_called()
+            self.assertFalse(path.exists())
+            with patch.object(runner, "revision", side_effect=[SOURCE, {**SOURCE, "git_tree": "c"*40}]):
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    runner.produce(path, *PINS)
+            self.assertFalse(path.exists())
+            with patch.object(runner, "revision", return_value=SOURCE):
+                runner.produce(path, *PINS)
+                self.assertEqual(json.loads(path.read_text())["source_revision"], SOURCE)
+                raw = path.read_bytes()
+                with self.assertRaises(ValueError):
+                    runner.produce(path, *PINS)
+                self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(capture.call_count, 2)
+
+    def test_replay_refuses_revision_change_after_read(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "proof.json"
-            path.write_text(json.dumps(fixture()), encoding="utf-8")
-            actual = witness.review_file(path)
-            self.assertEqual(actual["proof_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
-            path.write_text('{"schema_version":"a","schema_version":"b"}', encoding="utf-8")
-            result = subprocess.run([sys.executable, str(Path(witness.__file__)), "--proof", str(path)],
-                                    capture_output=True, text=True, timeout=5)
-            self.assertEqual(result.returncode, 3)
-            self.assertEqual(result.stdout, "")
-            self.assertIn("UNKNOWN:", result.stderr)
+            path.write_text(json.dumps({**fixture(), "source_revision": SOURCE}), encoding="utf-8")
+            with patch.object(witness, "revision", side_effect=[SOURCE, {**SOURCE, "git_tree": "d"*40}]):
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    witness.review_file(path, *PINS)
 
 
 class NodeTests(unittest.TestCase):

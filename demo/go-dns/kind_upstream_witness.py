@@ -7,8 +7,11 @@ import ipaddress
 import json
 from pathlib import Path
 import struct
+import re
+import subprocess
 
 import probe
+from kind_upstream_delivery import add_revision_arguments, read_regular, revision
 from kind_upstream_spec import BODY, DNS_PORT, HOST, HTTP_PORT, NAMESPACE, PHASES, PODS, SCRIPTS, corefile, lab_pod
 from upstream_witness import packet, require, same_json, unique_object
 
@@ -95,11 +98,15 @@ def service_snapshot(obj):
     return [uid, ipv4(spec["clusterIP"])]
 
 
+def reject_constant(_):
+    raise ValueError("nonfinite evidence number")
+
+
 def log_rows(log, size):
     require(isinstance(log, str), "expected original JSON-lines log")
     lines = log.splitlines()
     require(len(lines) == size, "unexpected witness log count")
-    return [json.loads(line, object_pairs_hook=unique_object) for line in lines]
+    return [json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant) for line in lines]
 
 
 def wire_result(wire, server):
@@ -204,23 +211,52 @@ def review(proof):
         raise ValueError("invalid Kind proof structure") from exc
 
 
-def review_file(path):
-    with Path(path).open("rb") as stream:
-        raw = stream.read(MAX_PROOF_BYTES + 1)
-    require(0 < len(raw) <= MAX_PROOF_BYTES, "proof size outside bounds")
-    result = review(json.loads(raw, object_pairs_hook=unique_object))
-    return {**result, "proof_sha256": hashlib.sha256(raw).hexdigest()}
+def receipt_bytes(result):
+    return (json.dumps(result, sort_keys=True) + "\n").encode("utf-8")
+
+
+def review_file(path, expected_sha, run_id=None, run_attempt=None, *,
+                receipt=None, expected_receipt_sha256=None):
+    source = revision(expected_sha, run_id, run_attempt)
+    require((receipt is None) == (expected_receipt_sha256 is None),
+            "receipt path and independent hash pin must be supplied together")
+    raw = read_regular(Path(path), MAX_PROOF_BYTES, "Kind DNS proof")
+    require(bool(raw), "empty proof")
+    proof = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    require(type(proof) is dict and set(proof) == {
+        "schema_version", "phases", "scripts_config", "upstream_log", "http_log", "source_revision",
+    }, "unexpected or unpinned Kind proof fields")
+    require(same_json(proof["source_revision"], source), "proof source revision or run mismatch")
+    result = {**review(proof), "schema_version": "sre.kind-upstream-dns-receipt/v2",
+              "source_revision": source, "proof_sha256": hashlib.sha256(raw).hexdigest(),
+              "training_admission_authorized": False,
+              "promotion_status": "PENDING_INDEPENDENT_LIVE_ACCEPTANCE"}
+    if receipt is not None:
+        require(isinstance(expected_receipt_sha256, str)
+                and re.fullmatch(r"[0-9a-f]{64}", expected_receipt_sha256) is not None,
+                "invalid independent receipt SHA-256 pin")
+        delivered = read_regular(Path(receipt), 16 * 1024, "Kind DNS receipt")
+        require(hashlib.sha256(delivered).hexdigest() == expected_receipt_sha256,
+                "delivered receipt differs from independent hash pin")
+        require(delivered == receipt_bytes(result), "receipt differs from independent replay")
+    require(revision(expected_sha, run_id, run_attempt) == source,
+            "source revision changed during replay")
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proof", type=Path, required=True)
+    add_revision_arguments(parser)
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--expected-receipt-sha256")
     args = parser.parse_args()
     try:
-        result = review_file(args.proof)
-    except (ValueError, OSError, RecursionError) as exc:
+        result = review_file(args.proof, args.expected_sha, args.run_id, args.run_attempt,
+                             receipt=args.receipt, expected_receipt_sha256=args.expected_receipt_sha256)
+    except (ValueError, OSError, RecursionError, subprocess.SubprocessError) as exc:
         parser.exit(3, f"UNKNOWN: {exc}\n")
-    print(json.dumps(result, sort_keys=True))
+    print(receipt_bytes(result).decode("utf-8"), end="")
 
 
 if __name__ == "__main__":

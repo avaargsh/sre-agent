@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from kind_upstream_delivery import add_revision_arguments, destination, publish_report, revision
 from kind_upstream_spec import CLUSTER, NAMESPACE, PHASES, SCRIPTS, configmap, corefile, lab_pod, service
 
 HERE = Path(__file__).resolve().parent
@@ -61,27 +62,40 @@ def capture(kubeconfig):
             "http_log": kubectl("logs", "http", "-c", "lab")}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", required=True, type=Path)
-    args = parser.parse_args()
-    if args.out.exists():
-        parser.error("output already exists")
+def capture_named_kind():
     # Never read the default Kubernetes context. The named Kind cluster
     # supplies its own temporary kubeconfig, which is not part of the proof.
     clusters = subprocess.check_output(["kind", "get", "clusters"], text=True, timeout=30)
     if CLUSTER not in clusters.splitlines():
-        parser.error(f"required disposable Kind cluster {CLUSTER} does not exist")
+        raise ValueError(f"required disposable Kind cluster {CLUSTER} does not exist")
     with tempfile.TemporaryDirectory(prefix="sre-kind-upstream-") as directory:
         config = Path(directory) / "kubeconfig"
         fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as stream:
             subprocess.run(["kind", "get", "kubeconfig", "--name", CLUSTER],
                            stdout=stream, check=True, timeout=30)
-        proof = capture(config)
-    with args.out.open("x", encoding="utf-8") as stream:
-        json.dump(proof, stream, indent=2, sort_keys=True)
-        stream.write("\n")
+        return capture(config)
+
+
+def produce(path, expected_sha, run_id=None, run_attempt=None):
+    target = destination(path)
+    source = revision(expected_sha, run_id, run_attempt)
+    proof = capture_named_kind()
+    if revision(expected_sha, run_id, run_attempt) != source:
+        raise ValueError("source revision changed during capture")
+    # Stage and publish only complete evidence; never replace a prior proof.
+    publish_report(target, {**proof, "source_revision": source})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path)
+    add_revision_arguments(parser)
+    args = parser.parse_args()
+    try:
+        produce(args.out, args.expected_sha, args.run_id, args.run_attempt)
+    except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        parser.exit(3, f"UNKNOWN: {exc}\n")
 
 
 if __name__ == "__main__":
