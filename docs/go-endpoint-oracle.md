@@ -451,3 +451,38 @@ uses operator-authored Event fixtures, not genuine kubelet events. Only a
 successful execution of the disposable Kind workload workflow can exercise
 the actual kubelet-generated path. Do not equate the control-plane test or
 downloaded replay with that live acceptance.
+
+### Actual EndpointSlice controller, without kubelet or Service data plane
+
+The Go contract job also runs `tests/test_endpoint_controller_live.py` against
+checksum-pinned Kubernetes 1.34.1 / etcd 3.6.4 processes. Only the real
+EndpointSlice controller creates and reconciles the slices. The test operator
+creates a synthetic Node, binds two fixture Pods to it and changes their Pod
+IP/Ready status, but does not author EndpointSlice status. A separate reader
+uses the existing endpoint-only RBAC and a private loopback `kubectl proxy`.
+The experiment observes **2 → 0 → 2** ready endpoints with the same Service
+bytes and the same two Pod UIDs; each capture replays through the native CLI
+and is corroborated by an admin read at the exact collection resourceVersion.
+Unauthorized Service/EndpointSlice writes, Pod and Secret reads are denied.
+
+Manual invocation in an exact clean checkout (use independently verified
+binaries, including the controller-manager executable pin in `go.yml`):
+
+```bash
+SRE_KUBE_APISERVER_BIN=/verified/kube-apiserver \
+SRE_ETCD_BIN=/verified/etcd \
+SRE_KUBECTL_BIN=/verified/kubectl \
+SRE_KUBE_CONTROLLER_MANAGER_BIN=/verified/kube-controller-manager \
+SRE_ENDPOINT_ORACLE_NATIVE=/verified/sre-agent \
+SRE_ENDPOINT_CONTROLLER_EXPECTED_SHA="$(git rev-parse HEAD)" \
+SRE_ENDPOINT_CONTROLLER_PROOF=/new/private/proof-directory \
+  python -m pytest -v tests/test_endpoint_controller_live.py
+```
+
+The optional proof directory contains the three original native captures,
+admin Pod/Service/EndpointSlice bytes, replay receipts, RBAC results and
+manifest with source/binary/file digests. It does not contain kubeconfigs,
+credentials, a real kubelet or a traffic probe. This is controller convergence
+on operator-authored Pod status only; it does not replace the dedicated Kind
+workload gate or establish source authentication, workload recovery, root
+cause, training admission or execution authority.

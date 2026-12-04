@@ -132,7 +132,7 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/sre-kube-lab"
           cd "$RUNNER_TEMP/sre-kube-lab"
-          for bin in kube-apiserver kubectl; do
+          for bin in kube-apiserver kubectl kube-controller-manager; do
             curl --fail --location --retry 3 --max-time 180 --output "$bin" "https://dl.k8s.io/release/v1.34.1/bin/linux/amd64/$bin"
           done
           curl --fail --location --retry 3 --max-time 180 --output etcd-v3.6.4-linux-amd64.tar.gz \
@@ -140,9 +140,10 @@ jobs:
           printf '%s  %s\n' \
             a170577ea20f8c37a522114a259c36ec4ed397482d8f282c265248dedf2216c3 kube-apiserver \
             7721f265e18709862655affba5343e85e1980639395d5754473dafaadcaa69e3 kubectl \
+            91b7aa8c599f93515f347d3ee7fb12229a40db0ca02da3e7c5dc96fbca3ad2f3 kube-controller-manager \
             4d5f3101daa534e45ccaf3eec8d21c19b7222db377bcfd5e5a9144155238c105 etcd-v3.6.4-linux-amd64.tar.gz \
             | sha256sum -c -
-          chmod 700 kube-apiserver kubectl
+          chmod 700 kube-apiserver kubectl kube-controller-manager
           tar -xzf etcd-v3.6.4-linux-amd64.tar.gz etcd-v3.6.4-linux-amd64/etcd
       - name: Native Kubernetes HTTPS and RBAC with real alert producers (workload fixtures, no kubelet)
         shell: bash
@@ -206,6 +207,19 @@ jobs:
             --event-pins "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/pins.json" --event-pins-sha256 "$event_pin" \
             > "$RUNNER_TEMP/sre-exact-go/event-supplement-review.json"
           cmp "$RUNNER_TEMP/sre-exact-go/event-supplement-review.json" "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/supplement.json"
+      - name: Real EndpointSlice controller reconciliation (operator-authored Pod status)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SRE_KUBE_APISERVER_BIN="$RUNNER_TEMP/sre-kube-lab/kube-apiserver"
+          export SRE_ETCD_BIN="$RUNNER_TEMP/sre-kube-lab/etcd-v3.6.4-linux-amd64/etcd"
+          export SRE_KUBECTL_BIN="$RUNNER_TEMP/sre-kube-lab/kubectl"
+          export SRE_KUBE_CONTROLLER_MANAGER_BIN="$RUNNER_TEMP/sre-kube-lab/kube-controller-manager"
+          export SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent"
+          export SRE_ENDPOINT_CONTROLLER_EXPECTED_SHA="${{ github.sha }}"
+          export SRE_ENDPOINT_CONTROLLER_PROOF="$RUNNER_TEMP/sre-kube-proof/endpointslice-controller"
+          python -m pytest -v tests/test_endpoint_controller_live.py
+          test -s "$SRE_ENDPOINT_CONTROLLER_PROOF/manifest.json"
       - name: Upload scoped Event API fixture proof (not kubelet-generated events)
         uses: actions/upload-artifact@v4
         with:
