@@ -229,12 +229,24 @@ def test_signed_independent_release_approval_authorizes_only_pinned_train_snapsh
     assert result["train_dataset_sha256"] == bundle["release"]["datasets"]["train"]["dataset_sha256"]
 
 
-def test_unsigned_or_modified_approval_is_rejected(tmp_path):
+@pytest.mark.parametrize("field,value", [
+    ("decision", "APPROVE_WITH_CHANGES"),
+    ("train_dataset_sha256", "f" * 64),
+])
+def test_unsigned_or_modified_approval_is_rejected(tmp_path, field, value):
     bundle = make_admission(tmp_path)
     approval = dict(bundle["approval"])
-    approval["decision"] = "APPROVE_WITH_CHANGES"
+    approval[field] = value
     _rewrite_approval(bundle, approval, resign=False)
     with pytest.raises(ValueError, match="signature"):
+        verify(bundle)
+
+
+def test_valid_signature_does_not_authorize_non_approve_decision(tmp_path):
+    bundle = make_admission(tmp_path)
+    approval = dict(bundle["approval"], decision="APPROVE_WITH_CHANGES")
+    _rewrite_approval(bundle, approval)
+    with pytest.raises(ValueError, match="decision is not APPROVE"):
         verify(bundle)
 
 

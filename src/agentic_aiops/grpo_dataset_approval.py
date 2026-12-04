@@ -398,19 +398,11 @@ def verify_training_admission(
     _check_id(approval["approval_id"], "approval_id")
     _check_id(approval["key_id"], "key_id")
     _check_id(approval["approver_id"], "approver_id")
-    if approval["decision"] != "APPROVE":
-        raise ValueError("independent release approval decision is not APPROVE")
     for field in (
         "release_receipt_sha256", "train_dataset_sha256",
         "train_manifest_sha256", "train_receipt_ledger_sha256",
     ):
         _check_sha(approval[field], field)
-    for field in (
-        "release_receipt_sha256", "train_dataset_sha256",
-        "train_manifest_sha256", "train_receipt_ledger_sha256",
-    ):
-        if approval[field] != release_claims[field]:
-            raise ValueError(f"approval does not bind exact release {field}")
 
     signature_text = approval["signature_ed25519"]
     if type(signature_text) is not str:
@@ -447,6 +439,17 @@ def verify_training_admission(
         )
     except (InvalidSignature, ValueError) as exc:
         raise ValueError("independent release approval signature verification failed") from exc
+
+    # Interpret the decision and release bindings only after authenticating
+    # the signed payload, so tampering cannot masquerade as a genuine denial.
+    if approval["decision"] != "APPROVE":
+        raise ValueError("independent release approval decision is not APPROVE")
+    for field in (
+        "release_receipt_sha256", "train_dataset_sha256",
+        "train_manifest_sha256", "train_receipt_ledger_sha256",
+    ):
+        if approval[field] != release_claims[field]:
+            raise ValueError(f"approval does not bind exact release {field}")
 
     train_sha = hashlib.sha256(train_raw).hexdigest()
     if train_sha != release_claims["train_dataset_sha256"]:
