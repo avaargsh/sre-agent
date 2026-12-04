@@ -83,7 +83,7 @@ def snapshot_lora_parameters(
     total_elements = 0
     names: set[str] = set()
     slots: set[str] = set()
-    pairs: dict[str, set[str]] = {}
+    pairs: dict[str, dict[str, int]] = {}
     for name, tensor in model.named_parameters():
         if type(name) is not str or not name:
             raise ValueError("invalid parameter name")
@@ -103,10 +103,10 @@ def snapshot_lora_parameters(
         if canonical in slots:
             raise ValueError(f"duplicate or aliased LoRA parameter: {name}")
         slots.add(canonical)
-        pairs.setdefault(prefix, set()).add(kind)
         shape = tuple(tensor.shape)
-        if not shape or any(type(n) is not int or n <= 0 for n in shape):
+        if len(shape) != 2 or any(type(n) is not int or n <= 0 for n in shape):
             raise ValueError(f"invalid LoRA parameter shape: {name}")
+        pairs.setdefault(prefix, {})[kind] = shape[0] if kind == "A" else shape[1]
         elements = tensor.numel()
         if type(elements) is not int or elements != math.prod(shape):
             raise ValueError(f"invalid LoRA element count: {name}")
@@ -121,8 +121,10 @@ def snapshot_lora_parameters(
         total_elements += elements
     if trainable_count == 0:
         raise ValueError("no trainable LoRA adapter parameters")
-    if any(kinds != {"A", "B"} for kinds in pairs.values()):
+    if any(set(ranks) != {"A", "B"} for ranks in pairs.values()):
         raise ValueError("missing LoRA A/B parameter pair")
+    if any(ranks["A"] != ranks["B"] for ranks in pairs.values()):
+        raise ValueError("LoRA A/B rank mismatch")
     layouts.sort(key=lambda row: row[0])
     samples.sort(key=lambda row: row[0])
     return {

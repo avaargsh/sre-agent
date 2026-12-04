@@ -137,8 +137,8 @@ def test_different_lora_parameter_names_or_shapes_cannot_fake_delta():
     with pytest.raises(ValueError, match="parameter set"):
         verify_local_lora_update(before, after, global_step=1, max_steps=10)
     params = [
-        ("model.layers.0.q_proj.lora_A.default.weight", Parameter(b"first000", shape=(4, 1))),
-        ("model.layers.0.q_proj.lora_B.default.weight", Parameter(b"second01")),
+        ("model.layers.0.q_proj.lora_A.default.weight", Parameter(b"first000", shape=(1, 4))),
+        ("model.layers.0.q_proj.lora_B.default.weight", Parameter(b"second01", shape=(4, 1))),
     ]
     after = snapshot_lora_parameters(
         Model(params), tensor_bytes=lambda param: param.content
@@ -197,3 +197,17 @@ def test_dataset_path_replaced_after_open_uses_original_inode(tmp_path, monkeypa
     assert digest == hashlib.sha256(original).hexdigest()
     assert episodes[0].oracle.root_cause_id == "oom_killed"
     assert path.read_bytes() == b"replacement"
+
+
+@pytest.mark.parametrize("shape_a,shape_b,error", [
+    ((4,), (4,), "shape"),
+    ((1, 2, 2), (1, 2, 2), "shape"),
+    ((2, 2), (4, 1), "rank mismatch"),
+])
+def test_invalid_lora_pair_shape_or_rank_rejected(shape_a, shape_b, error):
+    model = Model([
+        ("model.layers.0.q_proj.lora_A.default.weight", Parameter(b"first000", shape=shape_a)),
+        ("model.layers.0.q_proj.lora_B.default.weight", Parameter(b"second00", shape=shape_b)),
+    ])
+    with pytest.raises(ValueError, match=error):
+        snapshot_lora_parameters(model, tensor_bytes=lambda param: param.content)
