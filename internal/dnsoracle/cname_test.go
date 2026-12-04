@@ -125,3 +125,37 @@ func TestDNSWireAnswerMetadataMustMatchRawPacket(t *testing.T) {
 		})
 	}
 }
+
+func TestDNSWireAcceptsDuplicateARecordsWithUniqueResolverAddresses(t *testing.T) {
+	const name = "checkout-api.golden-demo.svc.cluster.local"
+	packet := dnsAnswerPacket(0x1234, name, 0)
+	binary.BigEndian.PutUint16(packet[6:8], 2)
+	for i := 0; i < 2; i++ {
+		packet = cnameTestRR(packet, []byte{0xc0, 0x0c}, 1, 1, []byte{10, 96, 0, 88})
+	}
+	wire := cnameTestObservation(t, name, packet)
+	// The Python producer and system resolver emit unique A addresses.
+	wire.AnswerAddresses = []string{"10.96.0.88"}
+	probe := Probe{
+		SchemaVersion:    "sre.dns-probe/v1",
+		Host:             name,
+		ServiceIP:        "10.96.0.88",
+		Resolver:         "nameserver 10.96.0.10\n",
+		DNSOK:            true,
+		DNSAddresses:     []string{"10.96.0.88"},
+		NameHTTPStatus:   200,
+		DirectHTTPStatus: 200,
+		DNSWire:          wire,
+	}
+	raw, err := json.Marshal(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Diagnose(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Classification != "HEALTHY_NAME_AND_IP" {
+		t.Fatalf("unexpected classification: %s", got.Classification)
+	}
+}

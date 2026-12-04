@@ -10,6 +10,9 @@ import struct
 import time
 
 
+MAX_PACKET_BYTES = 4096
+
+
 def encode_dns_query(host, query_id):
     labels = host.rstrip(".").split(".")
     if not labels or any(not label or len(label.encode("idna")) > 63 for label in labels):
@@ -66,7 +69,7 @@ def skip_record(packet, offset):
 
 
 def parse_dns_response(packet, query_id, host):
-    if len(packet) < 12 or len(packet) > 4096:
+    if len(packet) < 12 or len(packet) > MAX_PACKET_BYTES:
         raise ValueError("DNS response size outside bounds")
     ident, flags, qd, an, ns, ar = struct.unpack("!6H", packet[:12])
     if ident != query_id or not flags & 0x8000 or flags & 0x7800 or flags & 0x0200:
@@ -169,7 +172,9 @@ def wire_query(host, server, port=53, timeout=2):
             client.settimeout(timeout)
             client.connect(target)
             client.send(query)
-            response = client.recv(4096)
+            # Read one extra byte so a truncated oversized datagram cannot
+            # masquerade as a valid response at the exact packet limit.
+            response = client.recv(MAX_PACKET_BYTES + 1)
         result["response_sha256"] = hashlib.sha256(response).hexdigest()
         result["response_base64"] = base64.b64encode(response).decode("ascii")
         rcode, answers, answer_count, answer_records, cname_chain = parse_dns_response(response, query_id, host)

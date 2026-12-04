@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 )
 
@@ -157,6 +158,9 @@ func ParseResponse(raw []byte, expectedID uint16, expectedName string) (Response
 	if _, ok := cnameTargets[current]; ok {
 		return out, errors.New("CNAME chain exceeds hop limit")
 	}
+	// Keep all raw RR metadata, but expose A addresses as the same
+	// sorted, unique projection used by the Python probe and getaddrinfo.
+	seenAddresses := make(map[string]bool)
 	for _, record := range out.AnswerRecords {
 		if record.Class != 1 {
 			continue
@@ -169,13 +173,17 @@ func ParseResponse(raw []byte, expectedID uint16, expectedName string) (Response
 			if _, isAlias := cnameTargets[record.Owner]; isAlias {
 				return out, errors.New("CNAME owner also carries an A answer")
 			}
-			out.Answers = append(out.Answers, record.Address)
+			if !seenAddresses[record.Address] {
+				seenAddresses[record.Address] = true
+				out.Answers = append(out.Answers, record.Address)
+			}
 		case 5:
 			if !visited[record.Owner] {
 				return out, errors.New("CNAME answer owner is outside the pinned query chain")
 			}
 		}
 	}
+	sort.Strings(out.Answers)
 	// NXDOMAIN/SERVFAIL may include a CNAME explaining which canonical target
 	// failed, but cannot simultaneously return an A RR for the requested chain.
 	if out.RCode != 0 && len(out.Answers) > 0 {

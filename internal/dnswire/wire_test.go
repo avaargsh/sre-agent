@@ -180,3 +180,58 @@ func TestParseResponseRejectsCNAMECyclesAndErrorRCODEWithAAnswer(t *testing.T) {
 		})
 	}
 }
+
+func TestParseResponseNormalizesAAddressesWithoutDiscardingRecords(t *testing.T) {
+	const name = "checkout.golden-demo.test"
+	packet := response(0x1234, name, 0, "10.96.0.88")
+	binary.BigEndian.PutUint16(packet[6:8], 3)
+	packet = appendTestRR(packet, []byte{0xc0, 0x0c}, 1, 1, []byte{10, 96, 0, 7})
+	packet = appendTestRR(packet, []byte{0xc0, 0x0c}, 1, 1, []byte{10, 96, 0, 88})
+	got, err := ParseResponse(packet, 0x1234, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AnswerCount != 3 || len(got.AnswerRecords) != 3 || got.AnswerRecords[0] != got.AnswerRecords[2] {
+		t.Fatalf("raw RR inventory lost: %+v", got)
+	}
+	if len(got.Answers) != 2 || got.Answers[0] != "10.96.0.7" || got.Answers[1] != "10.96.0.88" {
+		t.Fatalf("noncanonical A-address projection: %v", got.Answers)
+	}
+}
+
+func TestParseResponseCNAMEConflictsAndHopLimit(t *testing.T) {
+	const name = "checkout.golden-demo.test"
+	chain := func(hops int) []byte {
+		packet := response(0x1234, name, 0, "")
+		binary.BigEndian.PutUint16(packet[6:8], uint16(hops))
+		owner := name
+		for i := 1; i <= hops; i++ {
+			target := fmt.Sprintf("hop-%d.test", i)
+			packet = appendTestRR(packet, encodeTestName(owner), 5, 1, encodeTestName(target))
+			owner = target
+		}
+		return packet
+	}
+	got, err := ParseResponse(chain(16), 0x1234, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.CNAMEChain) != 16 || got.CNAMEChain[15] != "hop-16.test" {
+		t.Fatalf("unexpected boundary chain: %v", got.CNAMEChain)
+	}
+	if _, err := ParseResponse(chain(17), 0x1234, name); err == nil {
+		t.Fatal("accepted CNAME chain beyond the hop limit")
+	}
+	conflict := cnameResponse(0x1234, name, "one.test", false)
+	binary.BigEndian.PutUint16(conflict[6:8], 2)
+	conflict = appendTestRR(conflict, []byte{0xc0, 0x0c}, 5, 1, encodeTestName("two.test"))
+	if _, err := ParseResponse(conflict, 0x1234, name); err == nil {
+		t.Fatal("accepted conflicting CNAME targets")
+	}
+	unrelated := cnameResponse(0x1234, name, "one.test", false)
+	binary.BigEndian.PutUint16(unrelated[6:8], 2)
+	unrelated = appendTestRR(unrelated, encodeTestName("other.test"), 5, 1, encodeTestName("two.test"))
+	if _, err := ParseResponse(unrelated, 0x1234, name); err == nil {
+		t.Fatal("accepted unrelated CNAME owner")
+	}
+}

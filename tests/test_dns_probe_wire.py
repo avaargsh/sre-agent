@@ -219,3 +219,83 @@ def test_wire_parser_rejects_nxdomain_or_servfail_with_a_answer():
         assert got["rcode"] == -1
         assert got["response_base64"]
         assert "contradictory A answer" in got["error"]
+
+
+def test_wire_query_rejects_oversized_datagram_with_valid_prefix():
+    host = "checkout-api.golden-demo.svc.cluster.local"
+
+    def sized_response(query, extra):
+        packet = bytearray(response(query))
+        # Make the first 4096 bytes a structurally valid DNS response with an
+        # opaque additional RR; the extra byte must not be silently discarded.
+        struct.pack_into("!H", packet, 10, 1)
+        length = 4096 - len(packet) - 11
+        packet.extend(b"\0" + struct.pack("!HHIH", 65280, 1, 0, length))
+        packet.extend(bytes(length))
+        assert len(packet) == 4096
+        return bytes(packet) + bytes(extra)
+
+    for extra in (0, 1, 4096):
+        port, thread = serve_once(lambda query: sized_response(query, extra))
+        got = PROBE.wire_query(host, "127.0.0.1", port, 1)
+        thread.join(2)
+        assert not got["transport_error_kind"]
+        if extra == 0:
+            assert got["rcode"] == 0
+            assert got["answer_addresses"] == ["10.96.0.88"]
+            assert got["error"] == ""
+        else:
+            assert got["rcode"] == -1
+            assert got["answer_addresses"] == []
+            assert "size outside bounds" in got["error"]
+
+
+def test_wire_query_preserves_duplicate_a_records_but_normalizes_addresses():
+    host = "checkout-api.golden-demo.svc.cluster.local"
+
+    def duplicate(query):
+        packet = bytearray(response(query))
+        struct.pack_into("!H", packet, 6, 2)
+        packet.extend(packet[-16:])
+        return bytes(packet)
+
+    port, thread = serve_once(duplicate)
+    got = PROBE.wire_query(host, "127.0.0.1", port, 1)
+    thread.join(2)
+    assert got["error"] == ""
+    assert got["answer_count"] == 2
+    assert len(got["answer_records"]) == 2
+    assert got["answer_records"][0] == got["answer_records"][1]
+    assert got["answer_addresses"] == ["10.96.0.88"]
+
+
+def test_wire_parser_cname_conflicts_and_hop_limit():
+    host = "checkout-api.golden-demo.svc.cluster.local"
+    query = PROBE.encode_dns_query(host, 9)
+
+    def parse(edges):
+        packet = bytearray(query)
+        struct.pack_into("!H", packet, 2, 0x8180)
+        struct.pack_into("!H", packet, 6, len(edges))
+        for owner, target in edges:
+            data = encode_name(target)
+            packet.extend(encode_name(owner) + struct.pack("!HHIH", 5, 1, 0, len(data)) + data)
+        return PROBE.parse_dns_response(bytes(packet), 9, host)
+
+    chain = [host] + [f"hop-{i}.test" for i in range(1, 18)]
+    edges = list(zip(chain, chain[1:]))
+    result = parse(edges[:16])
+    assert result[2] == 16
+    assert result[4] == chain[1:17]
+    for bad, message in (
+        (edges, "hop limit"),
+        ([(host, "one.test"), (host, "two.test")], "conflicting CNAME"),
+        ([(host, "one.test"), ("one.test", host)], "loop"),
+        ([(host, "one.test"), ("other.test", "two.test")], "outside the pinned query chain"),
+    ):
+        try:
+            parse(bad)
+        except ValueError as exc:
+            assert message in str(exc)
+        else:
+            raise AssertionError(f"accepted invalid CNAME graph: {message}")
