@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,6 +17,7 @@ from agentic_aiops.grpo_dataset_release import (
 )
 
 _SPLITS = ("train", "validation", "test")
+ROOT = Path(__file__).resolve().parents[1]
 _FILES = {
     "admin-before.json", "observer.json", "probe.txt",
     "admin-after.json", "events.json", "report.json",
@@ -119,20 +123,25 @@ def test_release_gate_checks_three_manifests_and_keeps_training_on_hold(tmp_path
     assert receipt["production_eligible"] is False
 
 
+@pytest.mark.parametrize("pair", [
+    ("train", "validation"), ("train", "test"), ("validation", "test"),
+])
 @pytest.mark.parametrize("collision", ["episode_id", "fault_family", "evidence"])
-def test_release_gate_rejects_each_cross_split_leakage_class(tmp_path, collision):
-    train = episode("train-1", "family-train", "train", ["train-only"])
-    validation = episode("validation-1", "family-validation", "validation", ["validation-only"])
-    test = episode("test-1", "family-test", "test", ["test-only"])
+def test_release_gate_rejects_each_cross_split_leakage_class(tmp_path, pair, collision):
+    rows = {
+        "train": [episode("train-1", "family-train", "train", ["train-only"])],
+        "validation": [episode("validation-1", "family-validation", "validation", ["validation-only"])],
+        "test": [episode("test-1", "family-test", "test", ["test-only"])],
+    }
+    left = rows[pair[0]][0]
+    right = rows[pair[1]][0]
     if collision == "episode_id":
-        validation["episode_id"] = train["episode_id"]
+        right["episode_id"] = left["episode_id"]
     elif collision == "fault_family":
-        validation["fault_family"] = train["fault_family"]
+        right["fault_family"] = left["fault_family"]
     else:
-        validation["observations"][0]["text"] = train["observations"][0]["text"]
-    bundle = make_bundle(tmp_path, {
-        "train": [train], "validation": [validation], "test": [test],
-    })
+        right["observations"][0]["text"] = left["observations"][0]["text"]
+    bundle = make_bundle(tmp_path, rows)
     with pytest.raises(ValueError, match="leakage"):
         build_dataset_release(bundle["datasets"], bundle["pins"], output=tmp_path / "release.json")
     assert not (tmp_path / "release.json").exists()
@@ -149,9 +158,10 @@ def test_release_gate_detects_partial_observation_overlap_not_only_identical_set
         build_dataset_release(bundle["datasets"], bundle["pins"], output=tmp_path / "release.json")
 
 
-def test_release_gate_requires_independent_pins_for_each_manifest(tmp_path):
+@pytest.mark.parametrize("split", _SPLITS)
+def test_release_gate_requires_independent_pins_for_each_manifest(tmp_path, split):
     bundle = make_bundle(tmp_path)
-    bundle["pins"]["validation"]["manifest"] = "0" * 64
+    bundle["pins"][split]["manifest"] = "0" * 64
     with pytest.raises(ValueError, match="manifest SHA-256"):
         build_dataset_release(bundle["datasets"], bundle["pins"], output=tmp_path / "release.json")
     assert not (tmp_path / "release.json").exists()
@@ -325,3 +335,41 @@ def test_oracle_receipt_flows_through_real_importer_into_three_way_release_gate(
     assert receipt["training_admission_authorized"] is False
     assert receipt["source_authenticated"] is False
     assert receipt["live_fault_injection_verified"] is False
+
+
+def test_release_gate_rejects_reused_manifest_path(tmp_path):
+    bundle = make_bundle(tmp_path)
+    bundle["datasets"]["validation"]["manifest"] = bundle["datasets"]["train"]["manifest"]
+    with pytest.raises(ValueError, match="paths must be distinct"):
+        build_dataset_release(bundle["datasets"], bundle["pins"], output=tmp_path / "release.json")
+
+
+def test_build_and_verify_cli_smoke(tmp_path):
+    bundle = make_bundle(tmp_path)
+    output = tmp_path / "cli-release.json"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    common = []
+    for split in _SPLITS:
+        for artifact in ("dataset", "receipts", "manifest"):
+            common.extend([f"--{split}-{artifact}", str(bundle["datasets"][split][artifact])])
+            common.extend([
+                f"--expected-{split}-{artifact}-sha256",
+                bundle["pins"][split][artifact],
+            ])
+    built = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/build_grpo_dataset_release.py"),
+         *common, "--output", str(output)],
+        cwd=ROOT, env=env, text=True, capture_output=True,
+    )
+    assert built.returncode == 0, built.stderr
+    assert json.loads(built.stdout)["status"] == "STRUCTURAL_ACCEPTANCE_PENDING_INDEPENDENT_APPROVAL"
+
+    verified = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/verify_grpo_dataset_release.py"),
+         *common, "--release-receipt", str(output),
+         "--expected-release-receipt-sha256", _sha(output.read_bytes())],
+        cwd=ROOT, env=env, text=True, capture_output=True,
+    )
+    assert verified.returncode == 0, verified.stderr
+    assert json.loads(verified.stdout)["status"] == "CONTENT_MATCH"
