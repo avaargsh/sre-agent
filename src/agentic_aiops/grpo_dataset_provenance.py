@@ -116,16 +116,15 @@ def _publish_create_only(output: str | Path, raw: bytes) -> None:
             stage.unlink(missing_ok=True)
 
 
-def build_dataset_provenance(
+def _render_dataset_provenance(
     dataset_file: str | Path,
     receipts_file: str | Path,
     *,
     expected_dataset_sha256: str,
     expected_receipts_sha256: str,
     expected_split: str,
-    output: str | Path,
 ) -> dict[str, Any]:
-    """Bind every exact Episode JSONL line to one independently pinned import receipt."""
+    """Render canonical provenance bytes and summary without writing files."""
     if type(expected_split) is not str or expected_split not in _SPLITS:
         raise ValueError("expected_split must be train, validation or test")
     for name, pin in (("dataset SHA-256", expected_dataset_sha256), ("receipt ledger SHA-256", expected_receipts_sha256)):
@@ -205,8 +204,7 @@ def build_dataset_provenance(
         "semantic_near_duplicate_detection": False,
     }
     encoded = (json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-    _publish_create_only(output, encoded)
-    return {
+    return encoded, {
         "schema_version": "sre.grpo.dataset-provenance-receipt/v1",
         "dataset_sha256": dataset_sha,
         "receipt_ledger_sha256": receipts_sha,
@@ -219,6 +217,26 @@ def build_dataset_provenance(
     }
 
 
+def build_dataset_provenance(
+    dataset_file: str | Path,
+    receipts_file: str | Path,
+    *,
+    expected_dataset_sha256: str,
+    expected_receipts_sha256: str,
+    expected_split: str,
+    output: str | Path,
+) -> dict[str, Any]:
+    """Create a pinned provenance manifest without overwriting existing output."""
+    encoded, summary = _render_dataset_provenance(
+        dataset_file, receipts_file,
+        expected_dataset_sha256=expected_dataset_sha256,
+        expected_receipts_sha256=expected_receipts_sha256,
+        expected_split=expected_split,
+    )
+    _publish_create_only(output, encoded)
+    return summary
+
+
 def verify_dataset_provenance(
     manifest_file: str | Path,
     dataset_file: str | Path,
@@ -229,10 +247,10 @@ def verify_dataset_provenance(
     expected_receipts_sha256: str,
     expected_split: str,
 ) -> dict[str, Any]:
-    """Recompute and byte-compare a provenance manifest after artifact transfer.
+    """Recompute and byte-compare a manifest without writing any files.
 
     All three digests are independently supplied pins. A content match proves
-    only consistency of the delivered files, not issuer identity or source truth.
+    consistency of delivered files, not issuer identity or source truth.
     """
     if type(expected_manifest_sha256) is not str or not _SHA256.fullmatch(expected_manifest_sha256):
         raise ValueError("invalid manifest SHA-256 pin")
@@ -240,18 +258,12 @@ def verify_dataset_provenance(
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
     if manifest_sha != expected_manifest_sha256:
         raise ValueError("provenance manifest SHA-256 mismatch")
-
-    parent = Path(manifest_file).parent
-    with tempfile.TemporaryDirectory(prefix=".sre-provenance-verify-", dir=parent) as directory:
-        expected_file = Path(directory) / "expected-provenance.json"
-        rebuilt = build_dataset_provenance(
-            dataset_file, receipts_file,
-            expected_dataset_sha256=expected_dataset_sha256,
-            expected_receipts_sha256=expected_receipts_sha256,
-            expected_split=expected_split,
-            output=expected_file,
-        )
-        expected_raw = _read_regular(expected_file, name="rebuilt provenance manifest")
+    expected_raw, rebuilt = _render_dataset_provenance(
+        dataset_file, receipts_file,
+        expected_dataset_sha256=expected_dataset_sha256,
+        expected_receipts_sha256=expected_receipts_sha256,
+        expected_split=expected_split,
+    )
     if manifest_raw != expected_raw:
         raise ValueError("provenance manifest content mismatch")
     return {
