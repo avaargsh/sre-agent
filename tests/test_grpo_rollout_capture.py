@@ -53,7 +53,7 @@ class ToyTokenizer:
 
 
 def capture(tmp_path, sampler, *, digest=None, revision=REV, size=4,
-            out=None, manifest=None):
+            out=None, manifest=None, admission=None):
     data, pinned = dataset_file(tmp_path)
     return capture_rollout_groups(
         data,
@@ -67,6 +67,7 @@ def capture(tmp_path, sampler, *, digest=None, revision=REV, size=4,
         group_size=size,
         seed=101,
         max_new_tokens=192,
+        training_admission=admission,
     )
 
 
@@ -449,3 +450,92 @@ def test_cli_rejects_unsigned_or_missing_release_approval_before_model_import(tm
     assert "release receipt" in rejected.stderr.lower()
     assert not (tmp_path / "capture.jsonl").exists()
     assert not (tmp_path / "capture.json").exists()
+
+
+def test_capture_manifest_binds_the_verified_independent_training_admission(tmp_path):
+    from agentic_aiops.grpo_training import load_episodes
+
+    dataset, pinned = dataset_file(tmp_path)
+    episode = next(ep for ep in load_episodes(dataset) if ep.split == "train")
+    admission = {
+        "schema_version": "sre.grpo.training-admission/v1",
+        "status": "TRAINING_ADMISSION_AUTHORIZED",
+        "release_receipt_sha256": "1" * 64,
+        "approval_sha256": "2" * 64,
+        "keyring_sha256": "3" * 64,
+        "train_dataset_sha256": pinned,
+        "train_manifest_sha256": "4" * 64,
+        "train_receipt_ledger_sha256": "5" * 64,
+        "approver_id": "independent-data-owner",
+        "key_id": "dataset-release-key-2026",
+        "episode_count": 1,
+        "episodes": (episode,),
+        "training_admission_authorized": True,
+        "production_eligible": False,
+        "source_authenticated": False,
+        "live_fault_injection_verified": False,
+        "model_runtime_independently_verified": False,
+    }
+
+    result = capture(
+        tmp_path,
+        lambda prompt, seed: "{}",
+        admission=admission,
+    )
+    manifest = json.loads((tmp_path / "capture-manifest.json").read_text())
+
+    assert result["training_admission_authorized"] is True
+    assert manifest["training_admission_authorized"] is True
+    assert manifest["training_admission"] == {
+        "status": "TRAINING_ADMISSION_AUTHORIZED",
+        "release_receipt_sha256": "1" * 64,
+        "approval_sha256": "2" * 64,
+        "keyring_sha256": "3" * 64,
+        "train_dataset_sha256": pinned,
+        "train_manifest_sha256": "4" * 64,
+        "train_receipt_ledger_sha256": "5" * 64,
+        "approver_id": "independent-data-owner",
+        "key_id": "dataset-release-key-2026",
+        "episode_count": 1,
+    }
+    assert manifest["production_release_authorized"] is False
+
+
+@pytest.mark.parametrize("mutation", ["dataset_sha", "episode_inventory", "approval_flag"])
+def test_capture_rejects_unbound_training_admission_before_sampler(tmp_path, mutation):
+    from agentic_aiops.grpo_training import load_episodes
+
+    dataset, pinned = dataset_file(tmp_path)
+    episode = next(ep for ep in load_episodes(dataset) if ep.split == "train")
+    admission = {
+        "schema_version": "sre.grpo.training-admission/v1",
+        "status": "TRAINING_ADMISSION_AUTHORIZED",
+        "release_receipt_sha256": "1" * 64,
+        "approval_sha256": "2" * 64,
+        "keyring_sha256": "3" * 64,
+        "train_dataset_sha256": pinned,
+        "train_manifest_sha256": "4" * 64,
+        "train_receipt_ledger_sha256": "5" * 64,
+        "approver_id": "independent-data-owner",
+        "key_id": "dataset-release-key-2026",
+        "episode_count": 1,
+        "episodes": (episode,),
+        "training_admission_authorized": True,
+        "production_eligible": False,
+        "source_authenticated": False,
+        "live_fault_injection_verified": False,
+        "model_runtime_independently_verified": False,
+    }
+    if mutation == "dataset_sha":
+        admission["train_dataset_sha256"] = "0" * 64
+    elif mutation == "episode_inventory":
+        admission["episodes"] = ()
+    else:
+        admission["training_admission_authorized"] = False
+
+    calls = []
+    with pytest.raises(ValueError, match="admission"):
+        capture(tmp_path, lambda prompt, seed: calls.append(seed), admission=admission)
+    assert calls == []
+    assert not (tmp_path / "out.jsonl").exists()
+    assert not (tmp_path / "capture-manifest.json").exists()

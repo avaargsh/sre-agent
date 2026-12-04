@@ -225,7 +225,10 @@ The admission verifier checks the exact release receipt digest, approval-file
 digest, trusted keyring digest, signer identity/role/status, Ed25519 signature,
 and train dataset bytes. It returns only the pinned Train Episodes. The CLI
 rechecks the approval immediately before the first prompt is passed to the
-loaded model.
+loaded model. The resulting rollout manifest binds the release, approval,
+keyring, Train dataset, provenance-manifest and receipt-ledger digests plus
+the approver and key IDs; an unadmitted direct capture remains explicitly
+marked as not training-authorized.
 
 A successful admission reports TRAINING_ADMISSION_AUTHORIZED. This authorizes
 only use of that exact Train dataset under the configured approver keyring.
