@@ -78,6 +78,7 @@ func TestDNSOracleAcceptsTypedLoopbackTransportFailures(t *testing.T) {
  for kind, want := range map[string]string{
   "timeout": "DNS_TIMEOUT_WITH_IP_REACHABLE",
   "connection_refused": "DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE",
+  "transport_error": "DNS_TRANSPORT_ERROR_WITH_IP_REACHABLE",
  } {
   t.Run(kind, func(t *testing.T) {
    e, _, _ := fixture(t)

@@ -214,14 +214,15 @@ func validPod(raw []byte,name,host,ip string,broken bool)error{
  return nil
 }
 // isIsolatedClientResolverFailure preserves the historical generic v1
-// classification while accepting the explicit transport outcomes produced by
+// classification while accepting every explicit transport outcome produced by
 // the current loopback-resolver lab. Protocol RCODEs belong to the upstream
 // experiment and must not be accepted as proof of this injected local fault.
 func isIsolatedClientResolverFailure(classification string) bool {
  switch classification {
  case "DNS_FAILURE_WITH_IP_REACHABLE", // historical v1 replay
   "DNS_TIMEOUT_WITH_IP_REACHABLE",
-  "DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE":
+  "DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE",
+  "DNS_TRANSPORT_ERROR_WITH_IP_REACHABLE":
   return true
  default:
   return false
