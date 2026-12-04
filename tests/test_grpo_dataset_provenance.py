@@ -176,3 +176,72 @@ def test_cli_emits_manifest_receipt_for_exact_pinned_inputs(tmp_path):
     receipt = json.loads(result.stdout)
     assert receipt["episode_count"] == 1
     assert receipt["manifest_sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
+
+def test_verifier_recomputes_exact_manifest_against_pinned_inputs(tmp_path):
+    from agentic_aiops.grpo_dataset_provenance import verify_dataset_provenance
+
+    dataset, receipts_file, _ = write_inputs(
+        tmp_path, [episode("verify-episode", "verify-family", "validation", "verify")]
+    )
+    manifest_file = tmp_path / "validation.provenance.json"
+    build(dataset, receipts_file, manifest_file, "validation")
+    result = verify_dataset_provenance(
+        manifest_file, dataset, receipts_file,
+        expected_manifest_sha256=hashlib.sha256(manifest_file.read_bytes()).hexdigest(),
+        expected_dataset_sha256=hashlib.sha256(dataset.read_bytes()).hexdigest(),
+        expected_receipts_sha256=hashlib.sha256(receipts_file.read_bytes()).hexdigest(),
+        expected_split="validation",
+    )
+    assert result["status"] == "CONTENT_MATCH"
+    assert result["episode_count"] == 1
+    assert result["source_authenticated"] is False
+    assert result["training_admission_authorized"] is False
+
+
+def test_verifier_rejects_repinned_manifest_content_change(tmp_path):
+    from agentic_aiops.grpo_dataset_provenance import verify_dataset_provenance
+
+    dataset, receipts_file, _ = write_inputs(
+        tmp_path, [episode("verify-episode", "verify-family", "train", "verify")]
+    )
+    manifest_file = tmp_path / "provenance.json"
+    build(dataset, receipts_file, manifest_file, "train")
+    changed = json.loads(manifest_file.read_text())
+    changed["training_admission_authorized"] = True
+    manifest_file.write_text(json.dumps(changed, sort_keys=True, separators=(",", ":")) + "\n")
+    with pytest.raises(ValueError, match="content mismatch"):
+        verify_dataset_provenance(
+            manifest_file, dataset, receipts_file,
+            expected_manifest_sha256=hashlib.sha256(manifest_file.read_bytes()).hexdigest(),
+            expected_dataset_sha256=hashlib.sha256(dataset.read_bytes()).hexdigest(),
+            expected_receipts_sha256=hashlib.sha256(receipts_file.read_bytes()).hexdigest(),
+            expected_split="train",
+        )
+
+
+def test_verifier_rejects_wrong_manifest_pin_and_symlink(tmp_path):
+    from agentic_aiops.grpo_dataset_provenance import verify_dataset_provenance
+
+    dataset, receipts_file, _ = write_inputs(
+        tmp_path, [episode("verify-episode", "verify-family", "train", "verify")]
+    )
+    manifest_file = tmp_path / "provenance.json"
+    build(dataset, receipts_file, manifest_file, "train")
+    kwargs = {
+        "expected_dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
+        "expected_receipts_sha256": hashlib.sha256(receipts_file.read_bytes()).hexdigest(),
+        "expected_split": "train",
+    }
+    with pytest.raises(ValueError, match="manifest SHA-256"):
+        verify_dataset_provenance(
+            manifest_file, dataset, receipts_file,
+            expected_manifest_sha256="0" * 64, **kwargs,
+        )
+    link = tmp_path / "provenance-link.json"
+    link.symlink_to(manifest_file)
+    with pytest.raises(ValueError, match="non-symlink"):
+        verify_dataset_provenance(
+            link, dataset, receipts_file,
+            expected_manifest_sha256=hashlib.sha256(manifest_file.read_bytes()).hexdigest(),
+            **kwargs,
+        )
