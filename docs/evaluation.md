@@ -247,6 +247,29 @@ Each `scripts/import_sre_episode.py` invocation prints one
 import in a receipt ledger and concatenate the exact Episode JSONL rows without
 re-serializing them. Then create a split-specific provenance manifest:
 
+Capture the import receipt stream separately from the Episode file. Keep
+approval pins in the trusted review channel; do not derive them from an
+unreviewed manifest at import time:
+
+```bash
+: > /tmp/train-receipts.jsonl
+PYTHONPATH=src python scripts/import_sre_episode.py \
+  --scenario /reviewed/train-001-scenario.json \
+  --approval /reviewed/train-001-approval.json \
+  --expected-approval-sha256 "$APPROVAL_SHA256_001" \
+  --output /tmp/train-episode-001.jsonl \
+  >> /tmp/train-receipts.jsonl
+
+PYTHONPATH=src python scripts/import_sre_episode.py \
+  --scenario /reviewed/train-002-scenario.json \
+  --approval /reviewed/train-002-approval.json \
+  --expected-approval-sha256 "$APPROVAL_SHA256_002" \
+  --output /tmp/train-episode-002.jsonl \
+  >> /tmp/train-receipts.jsonl
+cat /tmp/train-episode-001.jsonl /tmp/train-episode-002.jsonl > /tmp/train.jsonl
+```
+
+
 ```bash
 # After individually importing independently reviewed records:
 cat /tmp/train-episode-*.jsonl > /tmp/train.jsonl
