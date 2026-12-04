@@ -359,7 +359,7 @@ def test_maximum_source_contract_round_trip_and_tamper_refusal(tmp_path):
     from agentic_aiops.grpo_dataset_provenance import build_dataset_provenance
 
     receipts_path = tmp_path / "import-receipts.jsonl"
-    receipts_path.write_text(json.dumps(receipt, sort_keys=True) + "\\n", encoding="utf-8")
+    receipts_path.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
     provenance_path = tmp_path / "episode.provenance.json"
     provenance = build_dataset_provenance(
         episode_path, receipts_path,
