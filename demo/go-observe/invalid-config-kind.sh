@@ -5,8 +5,6 @@ umask 077
 : "${EXPECTED_SHA:?exact Git SHA required}"
 : "${PROOF_DIR:?new private proof directory required}"
 ns=sre-invalid-config-lab
-lab=demo/go-observe/invalid_config_lab.py
-oracle=demo/go-observe/invalid_config_oracle.py
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test -z "$(git status --porcelain --untracked-files=normal)"
 test "$(kubectl config current-context)" = kind-sre-invalid-config
@@ -65,15 +63,15 @@ kubectl --kubeconfig "$work/event-reader" proxy --address=127.0.0.1 --port=18087
 pids+=("$!")
 for stage in before during after; do
   # Independent Pods; no writes by either observer. Only the config differs.
-  python3 "$lab" fixture --phase "$stage" | k create -f -
+  python3 demo/go-observe/invalid_config_lab.py fixture --phase "$stage" | k create -f -
   for pid in "${pids[@]}"; do kill -0 "$pid"; done
-  python3 "$lab" collect --phase "$stage" --directory "$PROOF_DIR" --native "$work/native" --admin "$work/admin" \
+  python3 demo/go-observe/invalid_config_lab.py collect --phase "$stage" --directory "$PROOF_DIR" --native "$work/native" --admin "$work/admin" \
     --pod-proxy http://127.0.0.1:18086 --event-proxy http://127.0.0.1:18087
   # Delete each observed Pod only after capturing its completed phase.
   kubectl --kubeconfig "$work/admin" --context kind-sre-invalid-config -n "$ns" delete pod "config-$stage" --wait=true --timeout=90s
  done
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test -z "$(git status --porcelain --untracked-files=normal)"
-python3 "$oracle" --directory "$PROOF_DIR" --native "$work/native" > "$work/receipt.json"
+python3 demo/go-observe/invalid_config_oracle.py --directory "$PROOF_DIR" --native "$work/native" > "$work/receipt.json"
 mv -- "$work/receipt.json" "$PROOF_DIR/receipt.json"
-python3 "$oracle" --directory "$PROOF_DIR" --native "$work/native" >/dev/null
+python3 demo/go-observe/invalid_config_oracle.py --directory "$PROOF_DIR" --native "$work/native" >/dev/null

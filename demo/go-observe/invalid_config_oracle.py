@@ -199,16 +199,26 @@ def snapshot(root):
     return result
 
 
+def run(args, raw):
+    result = subprocess.run(args, input=raw, capture_output=True, timeout=15)
+    require(result.returncode == 0 and 0 < len(result.stdout) <= MAX_RAW, 'native report replay rejected')
+    return result.stdout
+
+
+def replay_reports(native, name, uid, row, runner=run):
+    target = ['--namespace', NS, '--pod', 'config-'+name, '--uid', uid]
+    pod, events = row['pod_observer'], row['events_observer']
+    return {'pod_report': runner([native, 'replay-pod', *target, '--sha256', digest(pod)], pod),
+            'event_report': runner([native, 'replay-events', *target, '--sha256', digest(events)], events)}
+
+
 def review(root, native):
     frozen = snapshot(root)
     receipt = verify({name:{key:decode(raw) for key,raw in row.items() if key in KEYS} for name,row in frozen.items()})
     for name,row in frozen.items():
         uid = receipt['phases'][name]['pod_uid']
-        for key,command,report in [('pod_observer','replay-pod','pod_report'),('events_observer','replay-events','event_report')]:
-            raw = row[key]
-            result = subprocess.run([native,command,'--namespace',NS,'--pod','config-'+name,'--uid',uid,'--sha256',digest(raw)],
-                                    input=raw,capture_output=True,timeout=15)
-            require(result.returncode == 0 and result.stdout == row[report], 'native report replay rejected')
+        reports = replay_reports(native, name, uid, row)
+        require(all(reports[key] == row[key] for key in REPORTS), 'native report replay rejected')
     require(snapshot(root) == frozen, 'evidence changed during native replay')
     receipt.update(native_reports_replayed=True,source_sha256={name:{key:digest(raw) for key,raw in row.items()} for name,row in frozen.items()})
     existing = root/'receipt.json'

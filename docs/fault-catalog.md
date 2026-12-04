@@ -31,12 +31,12 @@ fault injection, model inference, training or write authority.
 
 | Source coverage | Cases | What exists |
 | --- | ---: | --- |
-| `oracle_lab` | 10 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding, wrong readiness probe port rollout |
+| `oracle_lab` | 11 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding, wrong readiness probe port rollout, invalid application configuration with replacement Pods |
 | `signal_lab` | 0 | No current signal-only case; the CrashLoop case now has an independent Oracle harness |
-| `synthetic` | 4 | Three paired test-only families and one synthetic OOM training family |
+| `synthetic` | 3 | Two paired test-only families and one synthetic OOM training family |
 | `planned` | 3 | Container creation error, node disk pressure and liveness restart storm |
 
-Nine Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
+Ten Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
 case has paired healthy and faulty clients rather than same-client recovery.
 An executable script may still fail in a real cluster. The audit deliberately
 reports `live_acceptance: NOT_ASSESSED` and `live_verified_case_count: null`,
@@ -68,6 +68,23 @@ that the workflow ran. The paired readiness-port holdout remains test-only.
 
 The real Kind execution and fresh-runner artifact replay have not yet been
 verified. Use only the named disposable cluster, never a production cluster.
+
+## Invalid application configuration (source harness)
+
+The independent `go-invalid-config-kind` workflow creates three sequential
+standalone Pods and three immutable non-secret ConfigMaps, using the same
+application source and image. The invalid configuration must produce exit
+78, a fixed configuration error log, and kubelet BackOff; healthy controls
+must serve the expected HTTP body. The restricted Pod and Event readers
+are separate from the admin-only witness. The independent replay compares
+retained original Pod and Event bytes with native reports.
+
+The source audit binds the literal embedded application source, collector,
+independent Oracle, RBAC and workflow replay invocation. It checks literal
+native calls in the Python AST, not comments. This is a replacement-Pod
+experiment, not same-Pod recovery. Local process and synthetic replay tests
+do not establish actual Kubernetes execution. The paired invalid-config
+holdout remains test-only and live acceptance remains NOT_ASSESSED.
 
 ## Controlled CrashLoopBackOff recovery (source harness)
 

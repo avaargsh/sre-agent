@@ -53,7 +53,7 @@ def rewrite(root, data):
 def test_inventory_reports_separate_maturity_levels(module):
     report = module.audit(REPO)
     assert report["target_count"] == 17
-    assert report["coverage_counts"] == {"oracle_lab": 10, "signal_lab": 0, "synthetic": 4, "planned": 3}
+    assert report["coverage_counts"] == {"oracle_lab": 11, "signal_lab": 0, "synthetic": 3, "planned": 3}
     assert report["synthetic_holdout_episodes"] == 12
     assert report["synthetic_training_episodes"] == 1
     assert report["unassigned_control_episodes"] == ["synthetic-unresolved-001"]
@@ -156,7 +156,8 @@ def test_missing_crashloop_support_rejected(module, staged, field):
 
 @pytest.mark.parametrize("case, family", [("scheduling-cpu", "holdout-scheduling-cpu"),
                                            ("missing-pvc", "holdout-volume-missing-claim"),
-                                           ("readiness-wrong-port", "holdout-readiness-port")])
+                                           ("readiness-wrong-port", "holdout-readiness-port"),
+                                           ("invalid-app-config", "holdout-crash-invalid-config")])
 def test_scheduler_lab_retains_synthetic_holdout_identity(module, case, family):
     report = module.audit(REPO)
     row = next(r for r in report["cases"] if r["id"] == case)
@@ -175,5 +176,24 @@ def test_wrong_port_python_source_dependency_gate(module, staged, mutation):
     else:
         path = root / row["lab"]["python_entrypoint"]
         path.write_text(path.read_text().replace("'evaluate-endpoints'", "'fake-command'") + "\n# evaluate-endpoints\n")
+    with pytest.raises((ValueError, OSError)):
+        module.audit(root)
+
+
+@pytest.mark.parametrize("mutation", ["missing_app_source", "missing_workflow_replay", "comment_only_replay", "missing_replay_declaration"])
+def test_invalid_config_source_dependency_gate(module, staged, mutation):
+    root, data = staged
+    row = next(r for r in data["cases"] if r["id"] == "invalid-app-config")
+    if mutation == "missing_app_source":
+        (root / "demo/go-observe/invalid_app_config.py").unlink()
+    elif mutation == "missing_workflow_replay":
+        path = root / row["lab"]["workflow"]
+        path.write_text(path.read_text().replace("python3 demo/go-observe/invalid_config_oracle.py", "# python3 demo/go-observe/invalid_config_oracle.py"))
+    elif mutation == "comment_only_replay":
+        path = root / row["lab"]["python_replay"]
+        path.write_text(path.read_text().replace("'replay-events'", "'fake-command'") + "\n# replay-events\n")
+    else:
+        row["lab"]["native_commands"].remove("replay-events")
+        rewrite(root, data)
     with pytest.raises((ValueError, OSError)):
         module.audit(root)

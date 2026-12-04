@@ -132,7 +132,8 @@ def audit(repo):
             lab = row["lab"]
             base_keys = {"workflow", "scripts", "markers", "native_commands", "recovery_scope"}
             require(type(lab) is dict and set(lab) in (base_keys, base_keys | {"independent_evaluator", "fixture"},
-                    base_keys | {"python_entrypoint", "support_files"}),
+                    base_keys | {"python_entrypoint", "support_files"},
+                    base_keys | {"python_entrypoint", "support_files", "python_replay"}),
                     "unexpected lab fields")
             workflow = text(lab["workflow"])
             require(workflow.startswith(".github/workflows/") and workflow.endswith(".yml"),
@@ -151,8 +152,10 @@ def audit(repo):
             python_commands = set()
             if "python_entrypoint" in lab:
                 read("scripts/audit_python_lab.py")
+                replay_entry = text(lab["python_replay"]) if "python_replay" in lab else None
                 python_commands = python_lab_commands(text(lab["python_entrypoint"]),
-                    string_list(lab["support_files"]), script_texts, read)
+                    string_list(lab["support_files"]), script_texts, read,
+                    replay_entry=replay_entry, workflow=workflow_text)
             commands = string_list(lab["native_commands"])
             for command in commands:
                 identifier(command)
@@ -160,7 +163,10 @@ def audit(repo):
                         (command in python_commands if "python_entrypoint" in lab else
                          any(command in content for content in script_texts)),
                         "missing registered or invoked native command")
-            external_evaluator = False
+            external_evaluator = "python_replay" in lab
+            if external_evaluator:
+                require({"replay-pod", "replay-events"} <= set(commands),
+                        "independent replay must declare native replay commands")
             if "independent_evaluator" in lab:
                 evaluator, fixture = text(lab["independent_evaluator"]), text(lab["fixture"])
                 require(evaluator.startswith("demo/") and evaluator.endswith(".py")

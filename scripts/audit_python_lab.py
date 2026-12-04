@@ -10,7 +10,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def python_lab_commands(entry, support, scripts, read):
+def python_lab_commands(entry, support, scripts, read, *, replay_entry=None, workflow=None):
     """Hash the declared reachable local imports and inspect literal native calls."""
     path = PurePosixPath(entry)
     require(entry.startswith('demo/') and path.suffix == '.py', 'invalid Python lab entrypoint')
@@ -28,7 +28,13 @@ def python_lab_commands(entry, support, scripts, read):
             require(candidate.suffix == '.py' and candidate.parent == path.parent and candidate.stem not in modules,
                     'invalid local Python module')
             modules[candidate.stem] = rel
+    if replay_entry is not None:
+        require(replay_entry in modules.values() and type(workflow) is str, 'undeclared independent replay')
+        replay_pattern = r'(?m)^\s*python3?\s+' + re.escape(replay_entry) + r'\s+'
+        require(any(re.search(replay_pattern, script) for script in scripts) and
+                re.search(replay_pattern, workflow) is not None, 'missing independent replay invocation')
     pending, visited, commands = [entry], set(), set()
+    replay_commands = set()
     while pending:
         rel = pending.pop()
         if rel in visited:
@@ -38,7 +44,22 @@ def python_lab_commands(entry, support, scripts, read):
             tree = ast.parse(read(rel).decode('utf-8'), filename=rel)
         except SyntaxError as exc:
             raise ValueError('invalid Python lab source') from exc
+        if rel == replay_entry:
+            require(any(isinstance(node, ast.FunctionDef) and node.name == 'review' for node in tree.body),
+                    'missing independent review entrypoint')
         for node in ast.walk(tree):
+            # A fixture can embed an adjacent Python program as exact source
+            # bytes rather than import it. Bind literal Path(__file__).with_name.
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and
+                    node.func.attr == 'with_name' and isinstance(node.func.value, ast.Call) and
+                    isinstance(node.func.value.func, ast.Name) and node.func.value.func.id == 'Path' and
+                    len(node.func.value.args) == 1 and isinstance(node.func.value.args[0], ast.Name) and
+                    node.func.value.args[0].id == '__file__' and len(node.args) == 1 and
+                    isinstance(node.args[0], ast.Constant) and type(node.args[0].value) is str and
+                    node.args[0].value.endswith('.py')):
+                source = PurePosixPath(node.args[0].value)
+                require(source.name == str(source) and source.stem in modules, 'undeclared embedded Python source')
+                pending.append(modules[source.stem])
             if isinstance(node, ast.Import):
                 imports = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
@@ -58,5 +79,9 @@ def python_lab_commands(entry, support, scripts, read):
             if (len(args) >= 2 and isinstance(args[0], ast.Name) and args[0].id == 'native' and
                     isinstance(args[1], ast.Constant) and type(args[1].value) is str):
                 commands.add(args[1].value)
+                if rel == replay_entry:
+                    replay_commands.add(args[1].value)
     require(visited == {entry, *modules.values()}, 'unused Python lab dependency')
+    if replay_entry is not None:
+        require({'replay-pod', 'replay-events'} <= replay_commands, 'missing independent native replay commands')
     return commands

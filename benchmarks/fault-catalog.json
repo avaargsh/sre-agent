@@ -308,13 +308,38 @@
       "id": "invalid-app-config",
       "title": "Application configuration failure",
       "mechanism": "Application exits due to invalid configuration, rather than generic process exit.",
-      "coverage": "synthetic",
-      "lab": null,
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-invalid-config-kind.yml",
+        "scripts": [
+          "demo/go-observe/invalid-config-kind.sh"
+        ],
+        "markers": [
+          "for stage in before during after; do",
+          "invalid_config_lab.py fixture",
+          "invalid_config_lab.py collect",
+          "invalid_config_oracle.py --directory"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "capture-events",
+          "replay-pod",
+          "replay-events"
+        ],
+        "recovery_scope": "before_during_after",
+        "python_entrypoint": "demo/go-observe/invalid_config_lab.py",
+        "support_files": [
+          "demo/go-observe/invalid_config_oracle.py",
+          "demo/go-observe/invalid_app_config.py",
+          "demo/go-observe/invalid-config-rbac.yaml"
+        ],
+        "python_replay": "demo/go-observe/invalid_config_oracle.py"
+      },
       "dataset": {
         "kind": "paired_holdout",
         "family": "holdout-crash-invalid-config"
       },
-      "next_gate": "Capture bounded application error and independent configuration change witness without exposing secrets."
+      "next_gate": "Run exact disposable Kind workflow; verify immutable config identity, mounted digest, actual kubelet BackOff and exit 78, previous log, and HTTP recovery in a replacement Pod, then independently replay downloaded evidence. Holdout remains test-only."
     },
     {
       "id": "upstream-dns",
