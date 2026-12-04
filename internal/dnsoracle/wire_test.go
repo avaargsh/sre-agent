@@ -58,7 +58,7 @@ func TestDNSWireRejectsResponseHashAndResolverMismatch(t *testing.T){
 }
 
 
-func TestDNSWireTransportTimeoutRemainsDistinctFromNXDOMAIN(t *testing.T) {
+func TestDNSWireLegacyTransportFailureRemainsGeneric(t *testing.T) {
 	p := Probe{
 		SchemaVersion: "sre.dns-probe/v1",
 		Host: "checkout-api.golden-demo.svc.cluster.local",
@@ -85,6 +85,77 @@ func TestDNSWireTransportTimeoutRemainsDistinctFromNXDOMAIN(t *testing.T) {
 	got, err := Diagnose(raw)
 	if err != nil { t.Fatal(err) }
 	if got.Classification != "DNS_FAILURE_WITH_IP_REACHABLE" {
-		t.Fatalf("transport failure must not be labelled NXDOMAIN: %+v", got)
+		t.Fatalf("legacy transport evidence must retain its generic classification: %+v", got)
+	}
+}
+
+func TestDNSWireTransportFailuresHaveDistinctClassifications(t *testing.T) {
+	cases := map[string]string{
+		"timeout": "DNS_TIMEOUT_WITH_IP_REACHABLE",
+		"connection_refused": "DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE",
+		"transport_error": "DNS_TRANSPORT_ERROR_WITH_IP_REACHABLE",
+	}
+	for kind, want := range cases {
+		t.Run(kind, func(t *testing.T) {
+			p := Probe{
+				SchemaVersion: "sre.dns-probe/v1",
+				Host: "checkout-api.golden-demo.svc.cluster.local",
+				ServiceIP: "10.96.0.88",
+				Resolver: "nameserver 10.96.0.10\n",
+				DNSOK: false,
+				DNSError: "resolver transport failed",
+				NameHTTPStatus: 0,
+				DirectHTTPStatus: 200,
+				DNSWire: &DNSWireObservation{
+					SchemaVersion: "sre.dns-wire/v1",
+					Server: "10.96.0.10",
+					ServerPort: 53,
+					QueryID: 7,
+					QueryName: "checkout-api.golden-demo.svc.cluster.local",
+					QueryType: "A",
+					RCode: -1,
+					AnswerAddresses: []string{},
+					Error: "resolver transport failed",
+					TransportErrorKind: kind,
+				},
+			}
+			raw, err := json.Marshal(p)
+			if err != nil { t.Fatal(err) }
+			got, err := Diagnose(raw)
+			if err != nil { t.Fatal(err) }
+			if got.Classification != want {
+				t.Fatalf("kind %q: got %q, want %q", kind, got.Classification, want)
+			}
+		})
+	}
+}
+
+func TestDNSWireRejectsUnknownTransportErrorKind(t *testing.T) {
+	p := Probe{
+		SchemaVersion: "sre.dns-probe/v1",
+		Host: "checkout-api.golden-demo.svc.cluster.local",
+		ServiceIP: "10.96.0.88",
+		Resolver: "nameserver 10.96.0.10\n",
+		DNSOK: false,
+		DNSError: "resolver transport failed",
+		NameHTTPStatus: 0,
+		DirectHTTPStatus: 200,
+		DNSWire: &DNSWireObservation{
+			SchemaVersion: "sre.dns-wire/v1",
+			Server: "10.96.0.10",
+			ServerPort: 53,
+			QueryID: 7,
+			QueryName: "checkout-api.golden-demo.svc.cluster.local",
+			QueryType: "A",
+			RCode: -1,
+			AnswerAddresses: []string{},
+			Error: "resolver transport failed",
+			TransportErrorKind: "not-a-real-kind",
+		},
+	}
+	raw, err := json.Marshal(p)
+	if err != nil { t.Fatal(err) }
+	if _, err := Diagnose(raw); err == nil {
+		t.Fatal("accepted unknown transport error kind")
 	}
 }

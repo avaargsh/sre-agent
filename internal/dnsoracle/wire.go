@@ -25,7 +25,8 @@ type DNSWireObservation struct {
 	AnswerAddresses []string "json:\"answer_addresses\""
 	ResponseSHA256  string "json:\"response_sha256\""
 	ResponseBase64  string "json:\"response_base64\""
-	Error           string "json:\"error\""
+	Error               string
+	TransportErrorKind   string "json:\"error\""
 }
 
 func firstNameserver(resolver string) string {
@@ -54,10 +55,19 @@ func validateDNSWire(p Probe) error {
 		if w.RCode != -1 || w.ResponseSHA256 != "" || len(w.AnswerAddresses) != 0 || w.Error == "" {
 			return errors.New("incomplete DNS transport failure evidence")
 		}
+		switch w.TransportErrorKind {
+		case "", "timeout", "connection_refused", "transport_error":
+			// Empty is retained for historical v1 evidence.
+		default:
+			return errors.New("unknown DNS transport failure kind")
+		}
 		if p.DNSOK {
 			return errors.New("wire transport failure contradicts successful resolver lookup")
 		}
 		return nil
+	}
+	if w.TransportErrorKind != "" {
+		return errors.New("DNS transport failure kind accompanies a DNS response")
 	}
 	if w.Error != "" || w.RCode < 0 || w.RCode > 15 ||
 		len(w.ResponseSHA256) != 64 || w.ResponseSHA256 != strings.ToLower(w.ResponseSHA256) {

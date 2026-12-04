@@ -74,6 +74,25 @@ def test_wire_query_distinguishes_nxdomain_from_transport_failure():
     assert failed["rcode"] == -1
     assert failed["response_base64"] == ""
     assert failed["error"]
+    assert failed["transport_error_kind"] == "connection_refused"
+
+
+def test_wire_query_classifies_udp_timeout_separately():
+    silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    silent.bind(("127.0.0.1", 0))
+    try:
+        got = PROBE.wire_query(
+            "checkout-api.golden-demo.svc.cluster.local",
+            "127.0.0.1",
+            silent.getsockname()[1],
+            0.05,
+        )
+    finally:
+        silent.close()
+    assert got["rcode"] == -1
+    assert got["response_base64"] == ""
+    assert got["transport_error_kind"] == "timeout"
+    assert got["error"]
 
 
 def test_wire_query_rejects_wrong_transaction_id_and_question():

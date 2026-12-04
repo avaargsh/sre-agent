@@ -151,12 +151,20 @@ func Diagnose(raw []byte)(Observation,error){
  if !p.DNSOK&&len(p.DNSAddresses)==0&&p.DNSError!=""&&
   p.NameHTTPStatus==0&&p.DirectHTTPStatus==200{
   classification="DNS_FAILURE_WITH_IP_REACHABLE"
-  if p.DNSWire!=nil && p.DNSWire.ResponseBase64!="" {
-   switch p.DNSWire.RCode {
-   case 3: classification="DNS_NXDOMAIN_WITH_IP_REACHABLE"
-   case 2: classification="DNS_SERVFAIL_WITH_IP_REACHABLE"
-   case 0: classification="DNS_NODATA_WITH_IP_REACHABLE"
-   default: classification="DNS_RCODE_FAILURE_WITH_IP_REACHABLE"
+  if p.DNSWire!=nil {
+   if p.DNSWire.ResponseBase64!="" {
+    switch p.DNSWire.RCode {
+    case 3: classification="DNS_NXDOMAIN_WITH_IP_REACHABLE"
+    case 2: classification="DNS_SERVFAIL_WITH_IP_REACHABLE"
+    case 0: classification="DNS_NODATA_WITH_IP_REACHABLE"
+    default: classification="DNS_RCODE_FAILURE_WITH_IP_REACHABLE"
+    }
+   } else {
+    switch p.DNSWire.TransportErrorKind {
+    case "timeout": classification="DNS_TIMEOUT_WITH_IP_REACHABLE"
+    case "connection_refused": classification="DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE"
+    case "transport_error": classification="DNS_TRANSPORT_ERROR_WITH_IP_REACHABLE"
+    }
    }
   }
  }

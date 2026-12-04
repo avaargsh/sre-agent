@@ -117,6 +117,7 @@ def wire_query(host, server, port=53, timeout=2):
         "response_sha256": "",
         "response_base64": "",
         "error": "",
+        "transport_error_kind": "",
     }
     try:
         parsed_server = ipaddress.ip_address(server)
@@ -133,7 +134,16 @@ def wire_query(host, server, port=53, timeout=2):
         rcode, answers = parse_dns_response(response, query_id, host)
         result["rcode"] = rcode
         result["answer_addresses"] = answers
-    except (OSError, ValueError) as exc:
+    except socket.timeout as exc:
+        result["transport_error_kind"] = "timeout"
+        result["error"] = str(exc)[:512]
+    except ConnectionRefusedError as exc:
+        result["transport_error_kind"] = "connection_refused"
+        result["error"] = str(exc)[:512]
+    except OSError as exc:
+        result["transport_error_kind"] = "transport_error"
+        result["error"] = str(exc)[:512]
+    except ValueError as exc:
         result["error"] = str(exc)[:512]
     return result
 
