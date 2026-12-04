@@ -1,7 +1,8 @@
 """Three-way GRPO dataset release gate with a deterministic, replayable receipt.
 
-The gate verifies split-specific provenance and cross-split structural isolation.
-It does not authenticate approval issuers, prove live faults, or authorize training.
+All nine source artifacts are opened once and validated from immutable byte
+snapshots. The gate does not authenticate approval issuers, prove live faults,
+or authorize model training.
 """
 from __future__ import annotations
 
@@ -14,8 +15,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
-from .grpo_dataset_audit import audit_dataset_splits
-from .grpo_dataset_provenance import verify_dataset_provenance
+from .grpo_dataset_audit import audit_dataset_splits_bytes
+from .grpo_dataset_provenance import verify_dataset_provenance_bytes
 
 _SPLITS = ("train", "validation", "test")
 _ARTIFACTS = ("dataset", "receipts", "manifest")
@@ -23,28 +24,49 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_FILE_BYTES = 4 * 1024 * 1024
 
 
-def _read_regular(path: str | Path, *, name: str) -> bytes:
-    source = Path(path)
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
+def _read_regular_snapshot(
+    path: str | Path, *, name: str
+) -> tuple[bytes, tuple[int, int]]:
+    """Open one regular inode, read bounded bytes once, and detect path swaps."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise ValueError("secure no-follow snapshot reads unavailable")
     try:
-        descriptor = os.open(source, flags)
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            | getattr(os, "O_CLOEXEC", 0),
+        )
     except OSError as exc:
         raise ValueError(f"{name} must be a readable regular non-symlink file") from exc
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise ValueError(f"{name} must be a regular non-symlink file")
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= _MAX_FILE_BYTES:
+            raise ValueError(f"{name} must be a bounded regular file")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
             raw = stream.read(_MAX_FILE_BYTES + 1)
+        after = os.fstat(descriptor)
+        identity_before = (
+            before.st_dev, before.st_ino, before.st_size,
+            before.st_mtime_ns, before.st_ctime_ns,
+        )
+        identity_after = (
+            after.st_dev, after.st_ino, after.st_size,
+            after.st_mtime_ns, after.st_ctime_ns,
+        )
+        if identity_before != identity_after:
+            raise ValueError(f"{name} changed while being read")
     finally:
         os.close(descriptor)
-    if not raw or len(raw) > _MAX_FILE_BYTES:
+
+    if not raw or len(raw) > _MAX_FILE_BYTES or len(raw) != before.st_size:
         raise ValueError(f"empty or oversized {name}")
-    return raw
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError as exc:
+        raise ValueError(f"{name} path changed while being read") from exc
+    if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
+        raise ValueError(f"{name} path changed while being read")
+    return raw, (before.st_dev, before.st_ino)
 
 
 def _validate_bundle(
@@ -58,7 +80,6 @@ def _validate_bundle(
 
     normalized: dict[str, dict[str, Path]] = {}
     seen_paths: set[Path] = set()
-    seen_inodes: set[tuple[int, int]] = set()
     for split in _SPLITS:
         artifacts = datasets[split]
         pins = expected_sha256[split]
@@ -71,32 +92,45 @@ def _validate_bundle(
             pin = pins[artifact]
             if type(pin) is not str or not _SHA256.fullmatch(pin):
                 raise ValueError(f"invalid {split} {artifact} SHA-256 pin")
-            path = Path(artifacts[artifact])
-            if path.is_symlink():
-                raise ValueError(f"{split} {artifact} must not be a symlink")
-            resolved = path.resolve(strict=True)
-            if resolved in seen_paths:
-                raise ValueError("all nine dataset, receipt and manifest paths must be distinct")
-            seen_paths.add(resolved)
-            metadata = resolved.stat()
-            inode = (metadata.st_dev, metadata.st_ino)
-            if inode in seen_inodes:
-                raise ValueError("hard-linked dataset release inputs are not allowed")
-            seen_inodes.add(inode)
+            try:
+                path = Path(artifacts[artifact])
+                path_key = Path(os.path.abspath(path))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid {split} {artifact} path") from exc
+            if path_key in seen_paths:
+                raise ValueError("all nine release input paths must be distinct")
+            seen_paths.add(path_key)
             normalized[split][artifact] = path
     return normalized
 
 
-def _render_release(
-    datasets: Mapping[str, Mapping[str, str | Path]],
+def _snapshot_bundle(
+    normalized: Mapping[str, Mapping[str, Path]],
+) -> tuple[dict[str, dict[str, bytes]], set[tuple[int, int]]]:
+    snapshots: dict[str, dict[str, bytes]] = {}
+    seen_inodes: set[tuple[int, int]] = set()
+    for split in _SPLITS:
+        snapshots[split] = {}
+        for artifact in _ARTIFACTS:
+            raw, inode = _read_regular_snapshot(
+                normalized[split][artifact], name=f"{split} {artifact}"
+            )
+            if inode in seen_inodes:
+                raise ValueError("all nine release inputs must be distinct regular files")
+            seen_inodes.add(inode)
+            snapshots[split][artifact] = raw
+    return snapshots, seen_inodes
+
+
+def _render_release_from_snapshots(
+    snapshots: Mapping[str, Mapping[str, bytes]],
     expected_sha256: Mapping[str, Mapping[str, str]],
 ) -> tuple[bytes, dict[str, Any]]:
-    normalized = _validate_bundle(datasets, expected_sha256)
     verified: dict[str, dict[str, Any]] = {}
     for split in _SPLITS:
-        artifacts = normalized[split]
+        artifacts = snapshots[split]
         pins = expected_sha256[split]
-        verified[split] = verify_dataset_provenance(
+        verified[split] = verify_dataset_provenance_bytes(
             artifacts["manifest"],
             artifacts["dataset"],
             artifacts["receipts"],
@@ -108,10 +142,10 @@ def _render_release(
         if verified[split]["status"] != "CONTENT_MATCH":
             raise ValueError(f"{split} provenance did not verify")
 
-    separation = audit_dataset_splits(
-        normalized["train"]["dataset"],
-        normalized["validation"]["dataset"],
-        normalized["test"]["dataset"],
+    separation = audit_dataset_splits_bytes(
+        snapshots["train"]["dataset"],
+        snapshots["validation"]["dataset"],
+        snapshots["test"]["dataset"],
         expected_train_sha256=expected_sha256["train"]["dataset"],
         expected_validation_sha256=expected_sha256["validation"]["dataset"],
         expected_test_sha256=expected_sha256["test"]["dataset"],
@@ -203,17 +237,21 @@ def build_dataset_release(
     *,
     output: str | Path,
 ) -> dict[str, Any]:
-    """Verify all split manifests and publish one create-only release receipt."""
+    """Verify one snapshot of all nine inputs and publish a create-only receipt."""
     normalized = _validate_bundle(datasets, expected_sha256)
     output_path = Path(output)
     if output_path.is_symlink():
         raise ValueError("release receipt output must not be a symlink")
     output_resolved = output_path.resolve()
-    if output_resolved in {
-        path.resolve() for artifacts in normalized.values() for path in artifacts.values()
-    }:
+    input_resolved = {
+        path.resolve(strict=True)
+        for artifacts in normalized.values() for path in artifacts.values()
+    }
+    if output_resolved in input_resolved:
         raise ValueError("release receipt output must be distinct from all inputs")
-    encoded, summary = _render_release(normalized, expected_sha256)
+
+    snapshots, _ = _snapshot_bundle(normalized)
+    encoded, summary = _render_release_from_snapshots(snapshots, expected_sha256)
     _publish_create_only(output_path, encoded)
     return summary
 
@@ -225,7 +263,7 @@ def verify_dataset_release(
     *,
     expected_release_receipt_sha256: str,
 ) -> dict[str, Any]:
-    """Rebuild and byte-compare a release receipt without writing any files."""
+    """Rebuild and byte-compare from one read of each source file, without writes."""
     if (
         type(expected_release_receipt_sha256) is not str
         or not _SHA256.fullmatch(expected_release_receipt_sha256)
@@ -242,19 +280,18 @@ def verify_dataset_release(
     }
     if receipt_resolved in input_resolved:
         raise ValueError("release receipt must be distinct from all dataset inputs")
-    receipt_inode = receipt_resolved.stat()
-    if (receipt_inode.st_dev, receipt_inode.st_ino) in {
-        (path.stat().st_dev, path.stat().st_ino)
-        for artifacts in normalized.values() for path in artifacts.values()
-    }:
-        raise ValueError("release receipt must not be hard-linked to a dataset input")
 
-    receipt_raw = _read_regular(receipt_path, name="release receipt")
+    receipt_raw, receipt_inode = _read_regular_snapshot(
+        receipt_path, name="release receipt"
+    )
+    snapshots, input_inodes = _snapshot_bundle(normalized)
+    if receipt_inode in input_inodes:
+        raise ValueError("release receipt must not be hard-linked to a dataset input")
     receipt_sha = hashlib.sha256(receipt_raw).hexdigest()
     if receipt_sha != expected_release_receipt_sha256:
         raise ValueError("release receipt SHA-256 mismatch")
 
-    expected_raw, summary = _render_release(normalized, expected_sha256)
+    expected_raw, summary = _render_release_from_snapshots(snapshots, expected_sha256)
     if receipt_raw != expected_raw:
         raise ValueError("release receipt content mismatch")
     return {

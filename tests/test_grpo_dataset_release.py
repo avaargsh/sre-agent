@@ -398,3 +398,28 @@ def test_release_gate_reads_each_of_nine_inputs_once_from_one_snapshot(tmp_path,
 
     assert result["status"] == "STRUCTURAL_ACCEPTANCE_PENDING_INDEPENDENT_APPROVAL"
     assert counts == {path: 1 for path in input_paths}
+
+
+def test_release_gate_rejects_input_path_replaced_after_open(tmp_path, monkeypatch):
+    """A pathname swap after open must not mix old provenance with new audit bytes."""
+    bundle = make_bundle(tmp_path)
+    dataset = bundle["datasets"]["train"]["dataset"]
+    original_open = os.open
+    replaced = []
+
+    def open_then_replace(path, flags, *args, **kwargs):
+        descriptor = original_open(path, flags, *args, **kwargs)
+        if Path(path) == dataset and not replaced:
+            replacement = tmp_path / "replacement.jsonl"
+            replacement.write_bytes(dataset.read_bytes() + b" ")
+            dataset.unlink()
+            replacement.rename(dataset)
+            replaced.append(True)
+        return descriptor
+
+    monkeypatch.setattr(os, "open", open_then_replace)
+    output = tmp_path / "must-not-publish.json"
+    with pytest.raises(ValueError, match="path changed while being read"):
+        build_dataset_release(bundle["datasets"], bundle["pins"], output=output)
+    assert replaced == [True]
+    assert not output.exists()

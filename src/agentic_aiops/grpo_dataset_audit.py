@@ -166,36 +166,66 @@ def audit_dataset_separation(
     }
 
 
-def audit_dataset_splits(
-    train_dataset: str | Path,
-    validation_dataset: str | Path,
-    test_dataset: str | Path,
+def _read_regular_snapshot(path: str | Path, *, name: str) -> bytes:
+    """Read one bounded regular file without following a symlink."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise ValueError("secure no-follow dataset reads unavailable")
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+    except OSError as exc:
+        raise ValueError(f"{name} must be a regular non-symlink file") from exc
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= _MAX_FILE_BYTES:
+            raise ValueError(f"{name} must be a bounded regular file")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            raw = stream.read(_MAX_FILE_BYTES + 1)
+        after = os.fstat(descriptor)
+        if (
+            before.st_dev, before.st_ino, before.st_size,
+            before.st_mtime_ns, before.st_ctime_ns
+        ) != (
+            after.st_dev, after.st_ino, after.st_size,
+            after.st_mtime_ns, after.st_ctime_ns
+        ):
+            raise ValueError(f"{name} changed while being read")
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > _MAX_FILE_BYTES or len(raw) != before.st_size:
+        raise ValueError(f"empty or oversized {name}")
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError as exc:
+        raise ValueError(f"{name} path changed while being read") from exc
+    if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
+        raise ValueError(f"{name} path changed while being read")
+    return raw
+
+
+def audit_dataset_splits_bytes(
+    train_raw: bytes,
+    validation_raw: bytes,
+    test_raw: bytes,
     *,
     expected_train_sha256: str,
     expected_validation_sha256: str,
     expected_test_sha256: str,
 ) -> dict[str, Any]:
-    """Audit all three immutable split files pairwise.
-
-    In addition to Episode IDs and fault families, this checks both complete
-    observation-set reuse and any individual observation reused across splits.
-    Matching is exact after case-folding and whitespace normalization; semantic
-    paraphrase detection is deliberately not claimed.
-    """
-    inputs = {
-        "train": (Path(train_dataset), expected_train_sha256),
-        "validation": (Path(validation_dataset), expected_validation_sha256),
-        "test": (Path(test_dataset), expected_test_sha256),
+    """Audit the exact supplied byte snapshots for all three dataset splits."""
+    raw_by_split = {
+        "train": (train_raw, expected_train_sha256),
+        "validation": (validation_raw, expected_validation_sha256),
+        "test": (test_raw, expected_test_sha256),
     }
-    resolved = [path.resolve(strict=True) for path, _ in inputs.values()]
-    if len(set(resolved)) != len(resolved):
-        raise ValueError("train, validation and test dataset paths must be distinct")
-
     loaded: dict[str, tuple[str, tuple[Any, ...]]] = {}
-    for split, (path, expected_sha) in inputs.items():
-        digest, episodes = _read_dataset(
-            path, name=f"{split}_dataset", expected_sha256=expected_sha
-        )
+    for split, (raw, expected_sha) in raw_by_split.items():
+        if type(expected_sha) is not str or len(expected_sha) != 64:
+            raise ValueError(f"invalid {split} dataset SHA-256 pin")
+        digest = _verify_pin(raw, expected_sha, f"{split}_dataset_sha256")
+        episodes = load_episodes_bytes(raw)
         if not episodes:
             raise ValueError(f"{split} dataset must be non-empty")
         if any(episode.split != split for episode in episodes):
@@ -211,18 +241,18 @@ def audit_dataset_splits(
     for left_name, right_name in pairs:
         left = loaded[left_name][1]
         right = loaded[right_name][1]
-        left_ids = {episode.episode_id for episode in left}
-        right_ids = {episode.episode_id for episode in right}
-        id_overlap = left_ids & right_ids
+        id_overlap = {episode.episode_id for episode in left} & {
+            episode.episode_id for episode in right
+        }
         if id_overlap:
             raise ValueError(
                 f"episode_id leakage between {left_name} and {right_name}: "
                 f"{len(id_overlap)} collision(s)"
             )
 
-        left_families = {episode.fault_family for episode in left}
-        right_families = {episode.fault_family for episode in right}
-        family_overlap = left_families & right_families
+        family_overlap = {episode.fault_family for episode in left} & {
+            episode.fault_family for episode in right
+        }
         if family_overlap:
             raise ValueError(
                 f"fault_family leakage between {left_name} and {right_name}: "
@@ -283,3 +313,33 @@ def audit_dataset_splits(
         "production_eligible": False,
         "source_classification": "UNVERIFIED_THREE_WAY_DATASET_SEPARATION_AUDIT",
     }
+
+
+def audit_dataset_splits(
+    train_dataset: str | Path,
+    validation_dataset: str | Path,
+    test_dataset: str | Path,
+    *,
+    expected_train_sha256: str,
+    expected_validation_sha256: str,
+    expected_test_sha256: str,
+) -> dict[str, Any]:
+    """Read each split once and audit those exact bytes pairwise."""
+    paths = {
+        "train": Path(train_dataset),
+        "validation": Path(validation_dataset),
+        "test": Path(test_dataset),
+    }
+    identities = [path.resolve(strict=True) for path in paths.values()]
+    if len(set(identities)) != 3:
+        raise ValueError("train, validation and test dataset paths must be distinct")
+    snapshots = {
+        split: _read_regular_snapshot(path, name=f"{split}_dataset")
+        for split, path in paths.items()
+    }
+    return audit_dataset_splits_bytes(
+        snapshots["train"], snapshots["validation"], snapshots["test"],
+        expected_train_sha256=expected_train_sha256,
+        expected_validation_sha256=expected_validation_sha256,
+        expected_test_sha256=expected_test_sha256,
+    )
