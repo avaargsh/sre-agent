@@ -8,6 +8,8 @@ on:
       - 'cmd/sre-agent/**'
       - 'internal/**'
       - 'go.mod'
+      - 'tests/test_lab_receipt_pin_workflows.py'
+      - '.github/workflows/go-wrong-port-kind.yml'
       - '.github/workflows/go-invalid-config-kind.yml'
   push:
     branches: [main]
@@ -15,6 +17,8 @@ permissions:
   contents: read
 jobs:
   config-lab:
+    outputs:
+      receipt_sha256: ${{ steps.pin.outputs.receipt_sha256 }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -30,7 +34,7 @@ jobs:
           bash -n demo/go-observe/invalid-config-kind.sh
           python -m pip install pytest
           go build -o "$RUNNER_TEMP/config-native" ./cmd/sre-agent
-          SRE_CONFIG_TEST_NATIVE="$RUNNER_TEMP/config-native" python -m pytest -q tests/test_invalid_app_config.py tests/test_invalid_config_oracle.py tests/test_invalid_config_lab.py
+          SRE_CONFIG_TEST_NATIVE="$RUNNER_TEMP/config-native" python -m pytest -q tests/test_invalid_app_config.py tests/test_invalid_config_oracle.py tests/test_invalid_config_lab.py tests/test_lab_receipt_pin_workflows.py
       - uses: helm/kind-action@v1.12.0
         with:
           cluster_name: sre-invalid-config
@@ -39,6 +43,15 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
           PROOF_DIR: ${{ runner.temp }}/invalid-config-proof
         run: bash demo/go-observe/invalid-config-kind.sh
+      - name: Pin completed lab receipt
+        id: pin
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/invalid-config-proof/receipt.json"
+          test -f "$receipt" && test ! -L "$receipt"
+          pin=$(sha256sum "$receipt" | cut -d ' ' -f1)
+          [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          printf 'receipt_sha256=%s\n' "$pin" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -59,7 +72,18 @@ jobs:
         with:
           name: invalid-config-proof-${{ github.sha }}
           path: ${{ runner.temp }}/invalid-config-proof
+      - name: Verify downloaded receipt against producer pin
+        env:
+          RECEIPT_PIN: ${{ needs.config-lab.outputs.receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/invalid-config-proof/receipt.json"
+          test -f "$receipt" && test ! -L "$receipt"
+          [[ "$RECEIPT_PIN" =~ ^[0-9a-f]{64}$ ]]
+          test "$(sha256sum "$receipt" | cut -d ' ' -f1)" = "$RECEIPT_PIN"
       - name: Independently replay downloaded original evidence
+        env:
+          RECEIPT_PIN: ${{ needs.config-lab.outputs.receipt_sha256 }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
@@ -68,6 +92,7 @@ jobs:
           go build -o "$RUNNER_TEMP/config-native" ./cmd/sre-agent
           python3 demo/go-observe/invalid_config_oracle.py --directory "$RUNNER_TEMP/invalid-config-proof" --native "$RUNNER_TEMP/config-native" > "$RUNNER_TEMP/invalid-config-review.json"
           cmp "$RUNNER_TEMP/invalid-config-proof/receipt.json" "$RUNNER_TEMP/invalid-config-review.json"
+          test "$(sha256sum "$RUNNER_TEMP/invalid-config-review.json" | cut -d ' ' -f1)" = "$RECEIPT_PIN"
       - uses: actions/upload-artifact@v4
         with:
           name: invalid-config-review-${{ github.sha }}
