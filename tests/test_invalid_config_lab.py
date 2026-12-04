@@ -77,3 +77,88 @@ def test_reject_without_publishing_partial_phase(tmp_path,fault):
     with pytest.raises(ValueError):
         lab.capture_once(folder,'during','/native','/admin','http://127.0.0.1:18086','http://127.0.0.1:18087',runner)
     assert not folder.exists()
+
+
+def test_native_capture_and_independent_roundtrip(tmp_path):
+    """Real native HTTP client + replay; synthetic API and admin-only operations."""
+    import os
+    from contextlib import ExitStack
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from invalid_config_oracle import review
+
+    native = os.environ.get('SRE_CONFIG_TEST_NATIVE')
+    if not native:
+        pytest.skip('set SRE_CONFIG_TEST_NATIVE to a built native CLI')
+    native = str(Path(native).resolve(strict=True))
+    current = {'stage': 'before', 'bad_event': False}
+    requests = []
+    base = '/api/v1/namespaces/' + lab.NS
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            stage = current['stage']
+            row = phase(stage)
+            url = urlsplit(self.path)
+            requests.append((self.server.server_port, self.path))
+            if self.server.server_port == 18086 and url.path == base+'/pods/config-'+stage and not url.query:
+                raw = encode(row['pod_observer'])
+            elif (self.server.server_port == 18087 and url.path == base+'/events' and
+                  parse_qs(url.query) == {'fieldSelector': ['involvedObject.uid='+row['pod_observer']['metadata']['uid']], 'limit': ['128']}):
+                event = row['events_observer']
+                if current['bad_event']:
+                    event['items'][0]['involvedObject']['uid'] = 'other-pod'
+                raw = encode(event)
+            else:
+                self.send_error(400)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_):
+            pass
+
+    def capture(folder, stage):
+        current['stage'] = stage
+        admin, _ = fake_runner(stage)
+
+        def runner(args, raw=None):
+            if args[0] == native:
+                return lab.run(args, raw)
+            return admin(args, raw)
+
+        lab.capture_once(folder, stage, native, '/admin', 'http://127.0.0.1:18086',
+                         'http://127.0.0.1:18087', runner)
+
+    def stop(server, thread):
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+    with ExitStack() as stack:
+        for port in (18086, 18087):
+            server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            stack.callback(stop, server, thread)
+        for stage in lab.PHASES:
+            capture(tmp_path/stage, stage)
+        assert len(requests) == 6
+        receipt = review(tmp_path, native)
+        assert receipt['native_reports_replayed'] is True
+        assert receipt['live_execution_authenticated'] is False
+        assert receipt['production_eligible'] is False
+        (tmp_path/'receipt.json').write_bytes(encode(receipt))
+        assert review(tmp_path, native) == receipt
+        # Native capture itself rejects a foreign UID in the EventList;
+        # neither a partial phase nor a valid receipt may be published.
+        current['bad_event'] = True
+        rejected = tmp_path.parent/(tmp_path.name+'-rejected')
+        with pytest.raises(ValueError):
+            capture(rejected, 'during')
+        assert not rejected.exists()
+        assert len(requests) == 8
