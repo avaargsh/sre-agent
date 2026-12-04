@@ -116,23 +116,40 @@ def _publish_create_only(output: str | Path, raw: bytes) -> None:
             stage.unlink(missing_ok=True)
 
 
-def _render_dataset_provenance(
-    dataset_file: str | Path,
-    receipts_file: str | Path,
+def _validate_provenance_pins(
     *,
     expected_dataset_sha256: str,
     expected_receipts_sha256: str,
     expected_split: str,
-) -> dict[str, Any]:
-    """Render canonical provenance bytes and summary without writing files."""
+) -> None:
     if type(expected_split) is not str or expected_split not in _SPLITS:
         raise ValueError("expected_split must be train, validation or test")
-    for name, pin in (("dataset SHA-256", expected_dataset_sha256), ("receipt ledger SHA-256", expected_receipts_sha256)):
+    for name, pin in (
+        ("dataset SHA-256", expected_dataset_sha256),
+        ("receipt ledger SHA-256", expected_receipts_sha256),
+    ):
         if type(pin) is not str or not _SHA256.fullmatch(pin):
             raise ValueError(f"invalid {name} pin")
 
-    dataset_raw = _read_regular(dataset_file, name="episode dataset")
-    receipts_raw = _read_regular(receipts_file, name="import receipt ledger")
+
+def _render_dataset_provenance_bytes(
+    dataset_raw: bytes,
+    receipts_raw: bytes,
+    *,
+    expected_dataset_sha256: str,
+    expected_receipts_sha256: str,
+    expected_split: str,
+) -> tuple[bytes, dict[str, Any]]:
+    """Render canonical provenance from the exact byte snapshots supplied."""
+    _validate_provenance_pins(
+        expected_dataset_sha256=expected_dataset_sha256,
+        expected_receipts_sha256=expected_receipts_sha256,
+        expected_split=expected_split,
+    )
+    if type(dataset_raw) is not bytes or not 0 < len(dataset_raw) <= _MAX_FILE_BYTES:
+        raise ValueError("empty or oversized episode dataset")
+    if type(receipts_raw) is not bytes or not 0 < len(receipts_raw) <= _MAX_FILE_BYTES:
+        raise ValueError("empty or oversized import receipt ledger")
     dataset_sha = hashlib.sha256(dataset_raw).hexdigest()
     receipts_sha = hashlib.sha256(receipts_raw).hexdigest()
     if dataset_sha != expected_dataset_sha256:
@@ -203,7 +220,9 @@ def _render_dataset_provenance(
         "production_eligible": False,
         "semantic_near_duplicate_detection": False,
     }
-    encoded = (json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    encoded = (
+        json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+    ).encode("utf-8")
     return encoded, {
         "schema_version": "sre.grpo.dataset-provenance-receipt/v1",
         "dataset_sha256": dataset_sha,
@@ -216,6 +235,24 @@ def _render_dataset_provenance(
         "production_eligible": False,
     }
 
+
+def _render_dataset_provenance(
+    dataset_file: str | Path,
+    receipts_file: str | Path,
+    *,
+    expected_dataset_sha256: str,
+    expected_receipts_sha256: str,
+    expected_split: str,
+) -> tuple[bytes, dict[str, Any]]:
+    """Read each input once, then render from immutable in-memory snapshots."""
+    dataset_raw = _read_regular(dataset_file, name="episode dataset")
+    receipts_raw = _read_regular(receipts_file, name="import receipt ledger")
+    return _render_dataset_provenance_bytes(
+        dataset_raw, receipts_raw,
+        expected_dataset_sha256=expected_dataset_sha256,
+        expected_receipts_sha256=expected_receipts_sha256,
+        expected_split=expected_split,
+    )
 
 def build_dataset_provenance(
     dataset_file: str | Path,
@@ -237,29 +274,26 @@ def build_dataset_provenance(
     return summary
 
 
-def verify_dataset_provenance(
-    manifest_file: str | Path,
-    dataset_file: str | Path,
-    receipts_file: str | Path,
+def verify_dataset_provenance_bytes(
+    manifest_raw: bytes,
+    dataset_raw: bytes,
+    receipts_raw: bytes,
     *,
     expected_manifest_sha256: str,
     expected_dataset_sha256: str,
     expected_receipts_sha256: str,
     expected_split: str,
 ) -> dict[str, Any]:
-    """Recompute and byte-compare a manifest without writing any files.
-
-    All three digests are independently supplied pins. A content match proves
-    consistency of delivered files, not issuer identity or source truth.
-    """
+    """Verify three supplied snapshots without reopening any source path."""
     if type(expected_manifest_sha256) is not str or not _SHA256.fullmatch(expected_manifest_sha256):
         raise ValueError("invalid manifest SHA-256 pin")
-    manifest_raw = _read_regular(manifest_file, name="provenance manifest")
+    if type(manifest_raw) is not bytes or not 0 < len(manifest_raw) <= _MAX_FILE_BYTES:
+        raise ValueError("empty or oversized provenance manifest")
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
     if manifest_sha != expected_manifest_sha256:
         raise ValueError("provenance manifest SHA-256 mismatch")
-    expected_raw, rebuilt = _render_dataset_provenance(
-        dataset_file, receipts_file,
+    expected_raw, rebuilt = _render_dataset_provenance_bytes(
+        dataset_raw, receipts_raw,
         expected_dataset_sha256=expected_dataset_sha256,
         expected_receipts_sha256=expected_receipts_sha256,
         expected_split=expected_split,
@@ -280,3 +314,26 @@ def verify_dataset_provenance(
         "training_admission_authorized": False,
         "production_eligible": False,
     }
+
+
+def verify_dataset_provenance(
+    manifest_file: str | Path,
+    dataset_file: str | Path,
+    receipts_file: str | Path,
+    *,
+    expected_manifest_sha256: str,
+    expected_dataset_sha256: str,
+    expected_receipts_sha256: str,
+    expected_split: str,
+) -> dict[str, Any]:
+    """Recompute and byte-compare a manifest from one read of each file."""
+    manifest_raw = _read_regular(manifest_file, name="provenance manifest")
+    dataset_raw = _read_regular(dataset_file, name="episode dataset")
+    receipts_raw = _read_regular(receipts_file, name="import receipt ledger")
+    return verify_dataset_provenance_bytes(
+        manifest_raw, dataset_raw, receipts_raw,
+        expected_manifest_sha256=expected_manifest_sha256,
+        expected_dataset_sha256=expected_dataset_sha256,
+        expected_receipts_sha256=expected_receipts_sha256,
+        expected_split=expected_split,
+    )
