@@ -2,6 +2,17 @@ name: go-dns-kind
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - "integrate/v01-endpoint-20261203"
+    paths:
+      - "internal/dnsoracle/**"
+      - "internal/dnswire/**"
+      - "tests/test_dns_probe_wire.py"
+      - "cmd/sre-agent/dns_oracle.go"
+      - "cmd/sre-agent/main.go"
+      - "demo/go-dns/**"
+      - ".github/workflows/go-dns-kind.yml"
   pull_request:
     paths:
       - "internal/dnsoracle/**"
