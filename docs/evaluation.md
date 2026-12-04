@@ -146,11 +146,15 @@ The resulting Unified Dataset Release Receipt is deterministic, create-only
 and independently replayable with
 `scripts/verify_grpo_dataset_release.py`. Its
 `STRUCTURAL_ACCEPTANCE_PENDING_INDEPENDENT_APPROVAL` status is deliberately
-not a training authorization. The importer binds each Episode to an
-out-of-band approval digest, but the release gate does not authenticate the
-approver's identity or reopen the approval files. An independent release
-approval remains mandatory; all training-admission and production flags stay
-false.
+not a training authorization. An independent data owner signs the exact
+receipt with Ed25519; the verifier checks that signature against a trusted,
+out-of-band digest-pinned keyring. The Qwen rollout CLI requires the signed
+approval before model loading and rechecks it before sending the first prompt.
+The private signing key remains outside the repository and dataset builder.
+This admits only the exact pinned Train dataset to the lab-only rollout path;
+it does not authenticate Oracle source truth, prove a live fault, or authorize
+production. The complete approval contract and commands are in
+`docs/grpo-dataset-release-gate.md`.
 
 See [GRPO three-way dataset release gate](grpo-dataset-release-gate.md) for
 the complete build/verify commands, receipt contract and Oracle-to-Importer

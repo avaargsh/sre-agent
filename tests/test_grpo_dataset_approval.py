@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentic_aiops.grpo_dataset_approval import verify_training_admission
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _canonical(value: dict) -> bytes:
@@ -331,3 +336,32 @@ def test_unsigned_payload_builder_binds_exact_release_and_train_hashes(tmp_path)
     assert payload["train_manifest_sha256"] == bundle["release"]["datasets"]["train"]["provenance_manifest_sha256"]
     assert payload["train_receipt_ledger_sha256"] == bundle["release"]["datasets"]["train"]["receipt_ledger_sha256"]
     assert canonical_approval_payload(payload) == _canonical(payload)
+
+
+def test_approval_payload_cli_emits_exact_canonical_signing_bytes(tmp_path):
+    bundle = make_admission(tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/build_grpo_release_approval_payload.py"),
+            "--release-receipt", str(bundle["release_file"]),
+            "--expected-release-receipt-sha256", bundle["release_sha"],
+            "--approval-id", "cli-approval-001",
+            "--key-id", "dataset-release-key-2026",
+            "--approver-id", "independent-data-owner",
+        ],
+        cwd=ROOT, capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    payload = {
+        "schema_version": "sre.grpo.dataset-release-approval/v1",
+        "approval_id": "cli-approval-001",
+        "decision": "APPROVE",
+        "key_id": "dataset-release-key-2026",
+        "approver_id": "independent-data-owner",
+        "release_receipt_sha256": bundle["release_sha"],
+        "train_dataset_sha256": bundle["release"]["datasets"]["train"]["dataset_sha256"],
+        "train_manifest_sha256": bundle["release"]["datasets"]["train"]["provenance_manifest_sha256"],
+        "train_receipt_ledger_sha256": bundle["release"]["datasets"]["train"]["receipt_ledger_sha256"],
+    }
+    assert result.stdout == _canonical(payload)
