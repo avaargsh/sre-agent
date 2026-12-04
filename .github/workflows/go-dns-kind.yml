@@ -6,6 +6,7 @@ on:
     paths:
       - "internal/dnsoracle/**"
       - "internal/dnswire/**"
+      - "tests/test_dns_probe_wire.py"
       - "cmd/sre-agent/dns_oracle.go"
       - "cmd/sre-agent/main.go"
       - "demo/go-dns/**"
@@ -23,6 +24,13 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python DNS wire probe regressions
+        run: |
+          python -m pip install --disable-pip-version-check "pytest>=8.0"
+          python -m pytest -q tests/test_dns_probe_wire.py
       - name: DNS wire parser and native classifier regressions
         run: go test -race ./internal/dnswire ./internal/dnsoracle ./cmd/sre-agent
       - uses: helm/kind-action@v1.12.0
