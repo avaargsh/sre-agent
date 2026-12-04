@@ -245,3 +245,45 @@ def test_verifier_rejects_wrong_manifest_pin_and_symlink(tmp_path):
             expected_manifest_sha256=hashlib.sha256(manifest_file.read_bytes()).hexdigest(),
             **kwargs,
         )
+
+def test_verifier_is_read_only_and_does_not_publish_a_rebuilt_manifest(tmp_path, monkeypatch):
+    from agentic_aiops import grpo_dataset_provenance as provenance_module
+
+    dataset, receipts_file, _ = write_inputs(
+        tmp_path, [episode("verify-readonly", "readonly-family", "train", "readonly")]
+    )
+    manifest_file = tmp_path / "provenance.json"
+    build(dataset, receipts_file, manifest_file, "train")
+    def forbidden_publish(*_args, **_kwargs):
+        pytest.fail("verification must not write temporary or final artifacts")
+    monkeypatch.setattr(provenance_module, "_publish_create_only", forbidden_publish)
+    result = provenance_module.verify_dataset_provenance(
+        manifest_file, dataset, receipts_file,
+        expected_manifest_sha256=hashlib.sha256(manifest_file.read_bytes()).hexdigest(),
+        expected_dataset_sha256=hashlib.sha256(dataset.read_bytes()).hexdigest(),
+        expected_receipts_sha256=hashlib.sha256(receipts_file.read_bytes()).hexdigest(),
+        expected_split="train",
+    )
+    assert result["status"] == "CONTENT_MATCH"
+
+
+def test_verify_cli_reports_content_match(tmp_path):
+    dataset, receipts_file, _ = write_inputs(
+        tmp_path, [episode("cli-verify", "cli-verify-family", "test", "cli-verify")]
+    )
+    manifest_file = tmp_path / "cli-verify.provenance.json"
+    build(dataset, receipts_file, manifest_file, "test")
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    command = [
+        sys.executable, str(ROOT / "scripts/verify_grpo_dataset_provenance.py"),
+        "--manifest", str(manifest_file), "--dataset", str(dataset),
+        "--receipts", str(receipts_file),
+        "--expected-manifest-sha256", hashlib.sha256(manifest_file.read_bytes()).hexdigest(),
+        "--expected-dataset-sha256", hashlib.sha256(dataset.read_bytes()).hexdigest(),
+        "--expected-receipts-sha256", hashlib.sha256(receipts_file.read_bytes()).hexdigest(),
+        "--split", "test",
+    ]
+    result = subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["status"] == "CONTENT_MATCH"
