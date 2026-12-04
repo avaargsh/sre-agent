@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -U pip
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,trust]"
       - name: Exact-commit Python test and evidence manifest
         run: |
           python scripts/verify_exact_tree.py \

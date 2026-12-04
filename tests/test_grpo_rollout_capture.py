@@ -164,6 +164,12 @@ def test_cli_never_loads_model_without_explicit_lab_flag_or_revision(tmp_path):
         sys.executable, str(script),
         "--execute", "--dataset", str(dataset),
         "--expected-dataset-sha256", sha,
+        "--release-receipt", str(tmp_path / "release.json"),
+        "--expected-release-receipt-sha256", "0" * 64,
+        "--approval", str(tmp_path / "approval.json"),
+        "--expected-approval-sha256", "0" * 64,
+        "--keyring", str(tmp_path / "keyring.json"),
+        "--expected-keyring-sha256", "0" * 64,
         "--model", "Qwen/Qwen3-0.6B",
         "--revision", REV,
         "--output", str(tmp_path / "capture.jsonl"),
@@ -418,3 +424,28 @@ def test_manifest_collision_never_unlinks_any_published_rollout(
     assert manifest.read_bytes() == b"competing-writer-manifest"
     assert output.exists(), "orphan rollout is safer than a racy delete"
     assert not list(tmp_path.glob(".sre-grpo-*.stage"))
+
+
+def test_cli_rejects_unsigned_or_missing_release_approval_before_model_import(tmp_path):
+    dataset, sha = dataset_file(tmp_path)
+    args = [
+        sys.executable, str(ROOT / "scripts/sample_sre_grpo.py"),
+        "--execute", "--lab-only",
+        "--dataset", str(dataset),
+        "--expected-dataset-sha256", sha,
+        "--release-receipt", str(tmp_path / "missing-release.json"),
+        "--expected-release-receipt-sha256", "0" * 64,
+        "--approval", str(tmp_path / "missing-approval.json"),
+        "--expected-approval-sha256", "0" * 64,
+        "--keyring", str(tmp_path / "missing-keyring.json"),
+        "--expected-keyring-sha256", "0" * 64,
+        "--model", "Qwen/Qwen3-0.6B",
+        "--revision", REV,
+        "--output", str(tmp_path / "capture.jsonl"),
+        "--manifest", str(tmp_path / "capture.json"),
+    ]
+    rejected = subprocess.run(args, capture_output=True, text=True, cwd=ROOT)
+    assert rejected.returncode == 3
+    assert "release receipt" in rejected.stderr.lower()
+    assert not (tmp_path / "capture.jsonl").exists()
+    assert not (tmp_path / "capture.json").exists()
