@@ -269,7 +269,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install 'hatchling>=1.25'
-          python -m pytest -v tests/test_readonly_preview.py tests/test_readonly_preview_v3.py tests/test_readonly_preview_smoke.py
+          python -m pytest -v tests/test_readonly_preview.py tests/test_readonly_preview_v3.py tests/test_readonly_preview_smoke.py tests/test_readonly_preview_install.py
           python scripts/readonly_preview.py build \
             --repo . --expected-sha "${{ github.sha }}" \
             --out "$RUNNER_TEMP/sre-readonly-preview" | tee "$RUNNER_TEMP/sre-exact-go/readonly-preview.log"
@@ -315,7 +315,7 @@ jobs:
         with:
           name: sre-readonly-preview-${{ github.sha }}-linux-amd64
           path: "${{ runner.temp }}/downloaded-preview"
-      - name: Verify downloaded archive with upstream pins and fresh offline smoke
+      - name: Verify and install downloaded archive with upstream pins and fresh offline smoke
         shell: bash
         env:
           ARCHIVE_PIN: ${{ needs.go-contracts.outputs.preview_sha256 }}
@@ -341,20 +341,36 @@ jobs:
           assert (root / (name + ".sha256")).read_bytes() == (pin + "  " + name + "\n").encode("ascii")
           PY
           archive="$RUNNER_TEMP/downloaded-preview/sre-agent-readonly-preview-${GITHUB_SHA:0:12}-linux-amd64.tar.gz"
-          python scripts/readonly_preview.py verify --archive "$archive" --sha256 "$ARCHIVE_PIN" \
-            --expected-sha "$GITHUB_SHA" --smoke > "$RUNNER_TEMP/preview-download-review.json"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tree="$(git rev-parse HEAD^{tree})"
+          python scripts/readonly_preview.py install --archive "$archive" --sha256 "$ARCHIVE_PIN" \
+            --expected-sha "$GITHUB_SHA" --expected-tree "$tree" --dest "$RUNNER_TEMP/installed-preview" \
+            > "$RUNNER_TEMP/preview-install-review.json"
           python - <<'PY'
           import json, os
           from pathlib import Path
           root = Path(os.environ["RUNNER_TEMP"])
           receipt = json.loads((root / "downloaded-preview/verification.json").read_bytes())
-          replay = json.loads((root / "preview-download-review.json").read_bytes())
+          installation = json.loads((root / "preview-install-review.json").read_bytes())
+          stored = json.loads((root / "installed-preview/installation.json").read_bytes())
+          assert installation == stored and installation["status"] == "INSTALLED"
+          assert installation["archive_schema_version"] == "sre.readonly-preview/v4"
+          assert all(installation[key] is False for key in ("source_authenticated", "root_cause_verified",
+                     "recovery_verified", "execution_authorized", "production_eligible"))
+          replay = {**{key: installation[key] for key in ("source_commit", "source_tree", "archive_sha256")},
+                    **installation["smoke"]}
           receipt.pop("schema_version")
           receipt.pop("archive")
           assert json.dumps(replay, sort_keys=True) == json.dumps(receipt, sort_keys=True), "download smoke mismatch"
+          (root / "preview-download-review.json").write_text(json.dumps(replay, indent=2) + "\n")
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: sre-readonly-preview-download-review-${{ github.sha }}
           path: "${{ runner.temp }}/preview-download-review.json"
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-readonly-preview-install-review-${{ github.sha }}
+          path: "${{ runner.temp }}/preview-install-review.json"
           if-no-files-found: error

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -189,11 +190,12 @@ def verify_archive(raw, pin, expected_commit):
 
 
 def clean_env():
-    env = os.environ.copy()
-    env.pop("PYTHONPATH", None)
-    env.pop("PYTHONHOME", None)
-    env.update(PYTHONNOUSERSITE="1", PIP_NO_INDEX="1", PIP_CONFIG_FILE=os.devnull,
-               PIP_DISABLE_PIP_VERSION_CHECK="1")
+    # Ambient pip target/requirements/find-links/config variables must not
+    # redirect a local-wheel installation or add network dependencies.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("PIP_", "PYTHON"))}
+    env.update(PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PIP_NO_INDEX="1",
+               PIP_CONFIG_FILE=os.devnull, PIP_DISABLE_PIP_VERSION_CHECK="1")
     return env
 
 
@@ -272,48 +274,122 @@ def event_smoke(native, work, env):
             "source_authenticated": False, "warning_count": 1}
 
 
-def smoke(files):
-    modes, version = inventory(files)
+def extract_files(files, root):
+    modes, _ = inventory(files)
+    for name, data in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(data)
+        path.chmod(modes[name])
+
+
+def require_platform():
     require(platform.system() == "Linux" and platform.machine() == "x86_64",
-            "smoke requires Linux/amd64")
+            "preview requires Linux/amd64")
+    require(sys.version_info >= (3, 11), "preview requires Python 3.11 or later")
+
+
+def install_venv(root, work, venv, env):
+    run([sys.executable, "-m", "venv", venv], work, env=env)
+    run([venv / "bin/python", "-m", "pip", "install", "--no-index", "--no-deps", root / WHEEL],
+        work, env=env)
+
+
+def smoke_installed(root, work, venv, version, env):
+    python = venv / "bin/python"
+    cli = venv / "bin/agentic-aiops"
+    native = root / NATIVE
+    cases = []
+    for script in ("verify_installed_evaluation.py", "verify_installed_endpoint.py", "verify_replay_endpoint_rca.py"):
+        args = [python, root / "scripts" / script, "--cli", cli]
+        if script == "verify_replay_endpoint_rca.py":
+            args += ["--native-cli", native]
+        receipt = json.loads(run(args, work, env=env))
+        require(receipt.get("status") == "PASS" and receipt.get("production_eligible") is False,
+                "invalid smoke receipt")
+        cases.append(receipt)
+    # Independently exercise the real native binary and frozen v1 scenario.
+    receipt = json.loads(run([native, "verify-bundle", "--scenario", "--file",
+                              root / "benchmarks/scenarios/checkout-latency.json"], work, env=env))
+    require(receipt.get("status") == "STRUCTURALLY_VALID", "native bundle smoke rejected")
+    result = {"status": "PASS", "synthetic": True, "production_eligible": False,
+              "checks": cases, "native_bundle_status": receipt["status"]}
+    if version in ("v2", "v3", "v4"):
+        result["alert_worker_smoke"] = alert_smoke(root, work, python, native, env, version)
+    if version == "v4":
+        result["event_smoke"] = event_smoke(native, work, env)
+    return result
+
+
+def smoke(files):
+    _, version = inventory(files)
+    require_platform()
     with tempfile.TemporaryDirectory(prefix="sre-preview-smoke-") as temp:
         work = Path(temp)
         root = work / "package"
         root.mkdir(mode=0o700)
-        for name, data in files.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("xb") as stream:
-                stream.write(data)
-            path.chmod(modes[name])
+        extract_files(files, root)
         env = clean_env()
         venv = work / "venv"
-        run([sys.executable, "-m", "venv", venv], work, env=env)
-        python = venv / "bin/python"
-        cli = venv / "bin/agentic-aiops"
-        native = root / NATIVE
-        run([python, "-m", "pip", "install", "--no-index", "--no-deps", root / WHEEL], work, env=env)
-        cases = []
-        for script in ("verify_installed_evaluation.py", "verify_installed_endpoint.py", "verify_replay_endpoint_rca.py"):
-            args = [python, root / "scripts" / script, "--cli", cli]
-            if script == "verify_replay_endpoint_rca.py":
-                args += ["--native-cli", native]
-            receipt = json.loads(run(args, work, env=env))
-            require(receipt.get("status") == "PASS" and receipt.get("production_eligible") is False,
-                    "invalid smoke receipt")
-            cases.append(receipt)
-        # The native binary and frozen v1 scenario are usable independently
-        # of Go tooling, model servers or a Kubernetes cluster.
-        receipt = json.loads(run([native, "verify-bundle", "--scenario", "--file",
-                                  root / "benchmarks/scenarios/checkout-latency.json"], work, env=env))
-        require(receipt.get("status") == "STRUCTURALLY_VALID", "native bundle smoke rejected")
-        result = {"status": "PASS", "synthetic": True, "production_eligible": False,
-                  "checks": cases, "native_bundle_status": receipt["status"]}
-        if version in ("v2", "v3", "v4"):
-            result["alert_worker_smoke"] = alert_smoke(root, work, python, native, env, version)
-        if version == "v4":
-            result["event_smoke"] = event_smoke(native, work, env)
-        return result
+        install_venv(root, work, venv, env)
+        return smoke_installed(root, work, venv, version, env)
+
+
+def install(archive, pin, commit, tree, destination):
+    # Verify the same opened archive bytes before creating or executing anything.
+    require_platform()
+    require(SHA.fullmatch(tree), "invalid independent source tree pin")
+    manifest, files = verify_archive(read_regular(archive, MAX_ARCHIVE), pin, commit)
+    require(manifest["source_tree"] == tree, "source tree mismatch")
+    _, version = inventory(files)
+    destination = destination.absolute()
+    require(not destination.exists() and not destination.is_symlink(), "new installation directory required")
+    root = destination.parent.resolve(strict=True) / destination.name
+    # The final path is used from the outset because venv console scripts embed
+    # their interpreter path. Never move an already created virtual environment.
+    root.mkdir(mode=0o700)
+    identity = root.lstat()
+    complete = False
+    try:
+        extract_files(files, root)
+        with (root / "manifest.json").open("xb") as stream:
+            stream.write(canonical(manifest))
+        env = clean_env()
+        venv = root / ".venv"
+        with tempfile.TemporaryDirectory(prefix="sre-preview-install-") as temp:
+            work = Path(temp)
+            install_venv(root, work, venv, env)
+            result = smoke_installed(root, work, venv, version, env)
+        require(result.get("status") == "PASS" and result.get("production_eligible") is False,
+                "installation smoke rejected")
+        for name, raw in files.items():
+            require(read_regular(root / name, MAX_FILE) == raw, "installed archive member changed")
+        require(read_regular(root / "manifest.json", MAX_MANIFEST) == canonical(manifest),
+                "installed manifest changed")
+        receipt = {"schema_version": "sre.readonly-preview-install/v1", "status": "INSTALLED",
+                   "archive_schema_version": manifest["schema_version"], "source_commit": commit,
+                   "source_tree": tree, "archive_sha256": pin, "native_cli": NATIVE,
+                   "python_cli": ".venv/bin/agentic-aiops", "synthetic": True,
+                   "production_eligible": False, "source_authenticated": False,
+                   "root_cause_verified": False, "recovery_verified": False,
+                   "execution_authorized": False, "smoke": result}
+        # The receipt is the completion marker; never publish it on a failure.
+        with (root / "installation.json").open("xb") as stream:
+            stream.write(canonical(receipt))
+        complete = True
+        return receipt
+    finally:
+        if not complete:
+            # Only clean the newly created private directory, not an existing
+            # target or a replacement/symlink introduced during installation.
+            try:
+                current = root.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISDIR(current.st_mode) and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                    shutil.rmtree(root)
 
 
 def git(repo, *args):
@@ -396,10 +472,18 @@ def main():
     verifier.add_argument("--sha256", required=True)
     verifier.add_argument("--expected-sha", required=True)
     verifier.add_argument("--smoke", action="store_true")
+    installer = sub.add_parser("install", help="verify, install and self-test in a new private directory")
+    installer.add_argument("--archive", type=Path, required=True)
+    installer.add_argument("--sha256", required=True)
+    installer.add_argument("--expected-sha", required=True)
+    installer.add_argument("--expected-tree", required=True)
+    installer.add_argument("--dest", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "build":
             receipt = build(args.repo, args.expected_sha, args.out)
+        elif args.command == "install":
+            receipt = install(args.archive, args.sha256, args.expected_sha, args.expected_tree, args.dest)
         else:
             manifest, files = verify_archive(read_regular(args.archive, MAX_ARCHIVE),
                                              args.sha256, args.expected_sha)

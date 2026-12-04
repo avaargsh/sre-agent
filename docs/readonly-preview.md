@@ -19,6 +19,47 @@ No Go toolchain, cluster, GPU, model API or network is needed after download.
 Obtain the expected archive SHA-256 and source Git commit from a trusted
 independent channel. A co-delivered checksum alone is not an issuer signature.
 
+### One-command installation (recommended)
+
+Obtain `scripts/readonly_preview.py` from the independently trusted source
+revision, not from unverified archive contents. It is a standalone Python
+script. With the expected archive SHA-256, full Git commit and tree from an
+independent channel, run:
+
+```bash
+python3 readonly_preview.py install \
+  --archive sre-agent-readonly-preview-COMMIT_PREFIX-linux-amd64.tar.gz \
+  --sha256 "$EXPECTED_ARCHIVE_SHA256" \
+  --expected-sha "$EXPECTED_GIT_COMMIT" \
+  --expected-tree "$EXPECTED_GIT_TREE" \
+  --dest "$HOME/sre-agent-preview"
+```
+
+The destination parent must exist; the final directory must not exist (even
+an empty directory or symlink is rejected). The installer validates the same
+opened archive bytes, expands only allowlisted files in a private directory,
+creates `.venv` at its final path, installs the local wheel without an index
+or dependencies, and runs the complete version-specific synthetic smoke on
+the installed CLI. Ambient pip/Python environment overrides are removed.
+Only after the smoke and installed member checks pass does it publish
+`installation.json` with status `INSTALLED`. Failure cleans the newly created
+private directory when it is still the same directory; interrupted or
+externally modified directories without a completion receipt are not valid
+installations. Do not move the installed directory (virtualenv paths are
+absolute). No Go toolchain, cluster, GPU or network is required.
+
+```bash
+cd "$HOME/sre-agent-preview"
+.venv/bin/agentic-aiops demo-endpoint --case readiness
+bin/sre-agent verify-bundle --scenario --file benchmarks/scenarios/checkout-latency.json
+```
+
+The new installer also accepts complete historical v1–v4 archives with their
+own independent pins. Its receipt is local content verification and synthetic
+smoke, not an issuer signature or production eligibility.
+
+### Manual extraction (alternative)
+
 ```bash
 # In a directory containing the tar.gz and its .sha256 file:
 archive=sre-agent-readonly-preview-COMMIT_PREFIX-linux-amd64.tar.gz
@@ -104,9 +145,9 @@ The preview build job publishes the archive SHA-256 and build-receipt
 SHA-256 as separate job outputs. A dependent job downloads the exact
 revision artifact into a fresh runner, checks its three-file inventory
 and receipt against these upstream pins, validates the archive using the
-source-tree verifier, creates a new offline virtual environment and
-re-runs the complete synthetic smoke. The replay receipt must match the
+source-tree verifier, installs into a new private directory and
+re-runs the complete synthetic smoke on that persistent installation. The replay receipt must match the
 original smoke result (excluding build-only envelope fields). The
-separate review artifact records the result. These same-workflow pins
+separate download review and installation receipt record the result. These same-workflow pins
 are transport/integrity checks, not an external issuer signature,
 independent fault oracle or production approval.
