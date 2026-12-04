@@ -131,3 +131,18 @@ def test_native_and_receipt(evidence):
     assert receipt["source_authenticated"] is False
     write(evidence / "receipt.json", receipt)
     assert oracle.review(evidence, "a" * 40, "control-plane-fixture", Path(native)) == receipt
+
+
+@pytest.mark.parametrize("phase", ["before", "during", "after"])
+def test_pod_request_exceeds_node_capacity(evidence, phase):
+    raw = (evidence / phase / "pod.json").read_bytes()
+    capacity = {"name": "fixture-worker", "uid": "node-uid", "allocatable_mcpu": 9}
+    with pytest.raises(ValueError, match="CPU request exceeds node capacity"):
+        oracle.pod_facts(raw, phase, capacity)
+
+
+@pytest.mark.parametrize("phase", ["before", "during", "after"])
+def test_pod_request_equals_node_capacity(evidence, phase):
+    raw = (evidence / phase / "pod.json").read_bytes()
+    capacity = {"name": "fixture-worker", "uid": "node-uid", "allocatable_mcpu": 10}
+    assert oracle.pod_facts(raw, phase, capacity)["pod_phase"] == "Pending"

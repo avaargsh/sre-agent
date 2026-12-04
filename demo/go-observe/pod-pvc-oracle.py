@@ -38,6 +38,8 @@ def pod_facts(raw, phase, capacity):
     require(app["name"] == "app" and app["image"] == "busybox:1.36.1" and
             app["command"] == ["sh", "-c", "sleep 600"] and app["resources"]["requests"]["cpu"] == "10m",
             "unexpected controlled workload")
+    require(common.cpu(app["resources"]["requests"]["cpu"]) <= capacity["allocatable_mcpu"],
+            "CPU request exceeds node capacity")
     if phase == "before":
         require(not spec.get("volumes") and not app.get("volumeMounts"), "control must not use claim")
     else:
