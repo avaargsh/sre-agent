@@ -19,6 +19,10 @@ READ_ONLY_TOOLS = frozenset({
     "kubernetes.get_events",
     "kubernetes.get_logs",
     "kubernetes.get_nodes",
+    # Frozen resource observations only; this list grants no runtime/API access.
+    "kubernetes.get_services",
+    "kubernetes.get_endpointslices",
+    "kubernetes.get_networkpolicies",
     "prometheus.query",
 })
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")

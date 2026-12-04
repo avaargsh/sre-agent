@@ -516,6 +516,20 @@ writes cannot produce a partially written final Episode path. The importer
 returns only an integrity receipt with issuer and live fault-injection
 verification flags set to **false**. A SHA256 pinned by the same untrusted
 producer is not independent approval or authenticated source provenance.
+The offline Episode v1 observation vocabulary includes three narrowly scoped
+network resource names: `kubernetes.get_services`,
+`kubernetes.get_endpointslices`, and `kubernetes.get_networkpolicies`.
+They represent frozen Service GET and scoped EndpointSlice/NetworkPolicy
+GET/LIST observations, not instructions or live tool registrations. The
+importer still requires the exact independently supplied approval pin and a
+matching Kubernetes source, and the existing Oracle, split, and output
+publication checks are unchanged. No exec, Secrets, writes, aliases or
+wildcard tool names are admitted. Existing v1 datasets retain their
+interpretation; older parser revisions reject these new names, so consumers
+must explicitly pin the updated parser before using expanded data. Neither
+a source hash nor a permitted tool name proves resource authenticity,
+causality, label independence or training admission.
+
 Combining multiple imported Episodes additionally requires the core
 `load_episodes` split-leakage validation. **No automatic training
 admission, SRE accuracy or production authorization follows from import.**
