@@ -217,3 +217,54 @@ def build_dataset_provenance(
         "training_admission_authorized": False,
         "production_eligible": False,
     }
+
+
+def verify_dataset_provenance(
+    manifest_file: str | Path,
+    dataset_file: str | Path,
+    receipts_file: str | Path,
+    *,
+    expected_manifest_sha256: str,
+    expected_dataset_sha256: str,
+    expected_receipts_sha256: str,
+    expected_split: str,
+) -> dict[str, Any]:
+    """Recompute and byte-compare a provenance manifest after artifact transfer.
+
+    All three digests are independently supplied pins. A content match proves
+    only consistency of the delivered files, not issuer identity or source truth.
+    """
+    if type(expected_manifest_sha256) is not str or not _SHA256.fullmatch(expected_manifest_sha256):
+        raise ValueError("invalid manifest SHA-256 pin")
+    manifest_raw = _read_regular(manifest_file, name="provenance manifest")
+    manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+    if manifest_sha != expected_manifest_sha256:
+        raise ValueError("provenance manifest SHA-256 mismatch")
+
+    parent = Path(manifest_file).parent
+    with tempfile.TemporaryDirectory(prefix=".sre-provenance-verify-", dir=parent) as directory:
+        expected_file = Path(directory) / "expected-provenance.json"
+        rebuilt = build_dataset_provenance(
+            dataset_file, receipts_file,
+            expected_dataset_sha256=expected_dataset_sha256,
+            expected_receipts_sha256=expected_receipts_sha256,
+            expected_split=expected_split,
+            output=expected_file,
+        )
+        expected_raw = _read_regular(expected_file, name="rebuilt provenance manifest")
+    if manifest_raw != expected_raw:
+        raise ValueError("provenance manifest content mismatch")
+    return {
+        "schema_version": "sre.grpo.dataset-provenance-verification/v1",
+        "status": "CONTENT_MATCH",
+        "manifest_sha256": manifest_sha,
+        "dataset_sha256": rebuilt["dataset_sha256"],
+        "receipt_ledger_sha256": rebuilt["receipt_ledger_sha256"],
+        "split": rebuilt["split"],
+        "episode_count": rebuilt["episode_count"],
+        "source_authenticated": False,
+        "independent_issuer_verified": False,
+        "live_fault_injection_verified": False,
+        "training_admission_authorized": False,
+        "production_eligible": False,
+    }

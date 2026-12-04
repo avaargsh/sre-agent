@@ -302,3 +302,23 @@ training. Continue to run
 Train and Validation/Test datasets. That audit still performs the separate
 cross-file Episode-ID, fault-family and exact normalized evidence-content
 checks; semantic near-duplicate detection is not claimed.
+
+### Verify a delivered provenance bundle
+
+After transfer, verify the manifest, Episode JSONL and receipt ledger together.
+Obtain all three SHA-256 pins from the trusted delivery channel:
+
+```bash
+PYTHONPATH=src python scripts/verify_grpo_dataset_provenance.py \
+  --manifest /delivery/train.provenance.json \
+  --dataset /delivery/train.jsonl \
+  --receipts /delivery/train-receipts.jsonl \
+  --expected-manifest-sha256 "$TRAIN_MANIFEST_SHA256" \
+  --expected-dataset-sha256 "$TRAIN_DATASET_SHA256" \
+  --expected-receipts-sha256 "$TRAIN_RECEIPTS_SHA256" \
+  --split train
+```
+
+`CONTENT_MATCH` means the delivered manifest exactly matches a fresh
+reconstruction from the pinned dataset and import-receipt ledger. It is not
+issuer authentication, live-fault verification or training authorization.
