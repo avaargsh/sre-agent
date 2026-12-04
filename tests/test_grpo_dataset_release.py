@@ -373,3 +373,28 @@ def test_build_and_verify_cli_smoke(tmp_path):
     )
     assert verified.returncode == 0, verified.stderr
     assert json.loads(verified.stdout)["status"] == "CONTENT_MATCH"
+
+
+def test_release_gate_reads_each_of_nine_inputs_once_from_one_snapshot(tmp_path, monkeypatch):
+    """Manifest verification and split audit must consume identical opened bytes."""
+    bundle = make_bundle(tmp_path)
+    output = tmp_path / "snapshot-release.json"
+    input_paths = {
+        path
+        for artifacts in bundle["datasets"].values()
+        for path in artifacts.values()
+    }
+    real_open = os.open
+    counts: dict[Path, int] = {}
+
+    def counted_open(path, flags, *args, **kwargs):
+        candidate = Path(path)
+        if candidate in input_paths:
+            counts[candidate] = counts.get(candidate, 0) + 1
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", counted_open)
+    result = build_dataset_release(bundle["datasets"], bundle["pins"], output=output)
+
+    assert result["status"] == "STRUCTURAL_ACCEPTANCE_PENDING_INDEPENDENT_APPROVAL"
+    assert counts == {path: 1 for path in input_paths}
