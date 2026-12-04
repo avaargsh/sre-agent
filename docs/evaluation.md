@@ -239,3 +239,43 @@ independently reviewed records into a train-only dataset and run the existing
 cross-file separation audit against Validation/Test. This package tool is
 currently specific to the controlled CrashLoop receipt schema; it is not a
 generic adapter for every Oracle lab.
+
+## Per-Episode provenance manifest for assembled GRPO datasets
+
+Each `scripts/import_sre_episode.py` invocation prints one
+`sre.grpo.import-receipt/v1` JSON record to stdout. Preserve one record per
+import in a receipt ledger and concatenate the exact Episode JSONL rows without
+re-serializing them. Then create a split-specific provenance manifest:
+
+```bash
+# After individually importing independently reviewed records:
+cat /tmp/train-episode-*.jsonl > /tmp/train.jsonl
+sha256sum /tmp/train.jsonl /tmp/train-receipts.jsonl
+
+PYTHONPATH=src python scripts/build_grpo_dataset_provenance.py \
+  --dataset /tmp/train.jsonl \
+  --receipts /tmp/train-receipts.jsonl \
+  --expected-dataset-sha256 "$TRAIN_DATASET_SHA256" \
+  --expected-receipts-sha256 "$TRAIN_RECEIPTS_SHA256" \
+  --split train \
+  --output /tmp/train.provenance.json
+```
+
+Repeat independently for Validation and Test. The builder requires out-of-band
+pins for both input files, validates the complete Episode JSONL through the
+existing strict loader, and requires a one-to-one mapping between every exact
+Episode line hash and one import receipt. It rejects duplicate/missing/extra
+receipts, mixed splits, changed Episode bytes, unknown receipt fields,
+unexpected source classifications, elevated issuer/live-fault flags, symlink
+inputs and output overwrite. The manifest records each Episode ID/fault family,
+the source scenario and approval SHA-256, the exact Episode line SHA-256 and
+the import-receipt line SHA-256.
+
+The manifest is a lineage index, not a signature or a second approval. It
+does not prove that source or approval hashes were issued by a trusted party,
+does not authenticate a live Kubernetes fault, and does not authorize model
+training. Continue to run
+`scripts/audit_sre_grpo_dataset_separation.py` with independently pinned
+Train and Validation/Test datasets. That audit still performs the separate
+cross-file Episode-ID, fault-family and exact normalized evidence-content
+checks; semantic near-duplicate detection is not claimed.

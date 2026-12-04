@@ -355,3 +355,23 @@ def test_maximum_source_contract_round_trip_and_tamper_refusal(tmp_path):
                                 output=rejected)
     assert not rejected.exists()
     assert episode_path.read_bytes() == original
+
+    from agentic_aiops.grpo_dataset_provenance import build_dataset_provenance
+
+    receipts_path = tmp_path / "import-receipts.jsonl"
+    receipts_path.write_text(json.dumps(receipt, sort_keys=True) + "\\n", encoding="utf-8")
+    provenance_path = tmp_path / "episode.provenance.json"
+    provenance = build_dataset_provenance(
+        episode_path, receipts_path,
+        expected_dataset_sha256=hashlib.sha256(episode_path.read_bytes()).hexdigest(),
+        expected_receipts_sha256=hashlib.sha256(receipts_path.read_bytes()).hexdigest(),
+        expected_split="test", output=provenance_path,
+    )
+    provenance_data = json.loads(provenance_path.read_text(encoding="utf-8"))
+    assert provenance["episode_count"] == 1
+    assert provenance_data["episodes"][0]["episode_id"] == episode.episode_id
+    assert provenance_data["episodes"][0]["source_sha256"] == receipt["source_sha256"]
+    assert provenance_data["episodes"][0]["approval_sha256"] == receipt["approval_sha256"]
+    assert provenance_data["episodes"][0]["episode_sha256"] == receipt["episode_sha256"]
+    assert provenance_data["source_authenticated"] is False
+    assert provenance_data["training_admission_authorized"] is False
