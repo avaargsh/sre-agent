@@ -81,3 +81,15 @@ func TestParseResponseRejectsWrongOrAmbiguousPacket(t *testing.T) {
 		})
 	}
 }
+
+
+func TestParseResponseRejectsARecordForDifferentOwner(t *testing.T) {
+	packet := question("checkout.golden-demo.test")
+	binary.BigEndian.PutUint16(packet[0:2], 0x1234)
+	binary.BigEndian.PutUint16(packet[2:4], 0x8180)
+	binary.BigEndian.PutUint16(packet[6:8], 1)
+	packet = append(packet, 5, 'o', 't', 'h', 'e', 'r', 0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 10, 96, 0, 88)
+	if _, err := ParseResponse(packet, 0x1234, "checkout.golden-demo.test"); err == nil {
+		t.Fatal("accepted an A record owned by a different DNS name")
+	}
+}

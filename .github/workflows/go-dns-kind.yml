@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - "internal/dnsoracle/**"
+      - "internal/dnswire/**"
       - "cmd/sre-agent/dns_oracle.go"
       - "cmd/sre-agent/main.go"
       - "demo/go-dns/**"
@@ -22,6 +23,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      - name: DNS wire parser and native classifier regressions
+        run: go test -race ./internal/dnswire ./internal/dnsoracle ./cmd/sre-agent
       - uses: helm/kind-action@v1.12.0
         with:
           cluster_name: golden-dns

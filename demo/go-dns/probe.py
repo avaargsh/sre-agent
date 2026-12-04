@@ -82,7 +82,7 @@ def parse_dns_response(packet, query_id, host):
         raise ValueError("DNS response question mismatch")
     answers = []
     for _ in range(an):
-        _, offset = decode_name(packet, offset)
+        owner, offset = decode_name(packet, offset)
         if offset + 10 > len(packet):
             raise ValueError("truncated DNS answer header")
         typ, klass, _, length = struct.unpack("!HHIH", packet[offset:offset + 10])
@@ -90,6 +90,8 @@ def parse_dns_response(packet, query_id, host):
         if offset + length > len(packet):
             raise ValueError("truncated DNS answer data")
         if typ == 1 and klass == 1:
+            if owner != name:
+                raise ValueError("A answer owner differs from pinned question")
             if length != 4:
                 raise ValueError("invalid IPv4 answer length")
             answers.append(str(ipaddress.IPv4Address(packet[offset:offset + 4])))

@@ -59,7 +59,7 @@ func ParseResponse(raw []byte, expectedID uint16, expectedName string) (Response
 		return out, errors.New("DNS question does not match pinned A/IN query")
 	}
 	for i := 0; i < an; i++ {
-		_, next, err := decodeName(raw, offset)
+		owner, next, err := decodeName(raw, offset)
 		if err != nil {
 			return out, err
 		}
@@ -75,6 +75,9 @@ func ParseResponse(raw []byte, expectedID uint16, expectedName string) (Response
 			return out, errors.New("truncated DNS answer data")
 		}
 		if typ == 1 && rrclass == 1 {
+			if owner != name {
+				return out, errors.New("A answer owner differs from pinned question")
+			}
 			if rdlen != 4 {
 				return out, errors.New("invalid IPv4 DNS answer length")
 			}

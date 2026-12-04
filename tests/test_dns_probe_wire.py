@@ -90,3 +90,22 @@ def test_wire_query_rejects_wrong_transaction_id_and_question():
         assert "question mismatch" in str(exc)
     else:
         raise AssertionError("accepted a response for a different DNS question")
+
+
+def test_wire_parser_rejects_unrelated_a_record_owner():
+    query = PROBE.encode_dns_query("checkout.golden-demo.svc.cluster.local", 19)
+    _, offset = PROBE.decode_name(query, 12)
+    packet = bytearray(query[:12])
+    struct.pack_into("!H", packet, 0, 19)
+    struct.pack_into("!H", packet, 2, 0x8180)
+    struct.pack_into("!H", packet, 4, 1)
+    struct.pack_into("!H", packet, 6, 1)
+    packet.extend(query[12:offset + 4])
+    packet.extend(b"\x05other\xc0\x00\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04")
+    packet.extend(socket.inet_aton("10.96.0.88"))
+    try:
+        PROBE.parse_dns_response(bytes(packet), 19, "checkout-api.golden-demo.svc.cluster.local")
+    except ValueError as exc:
+        assert "owner differs" in str(exc)
+    else:
+        raise AssertionError("accepted unrelated A answer owner")
