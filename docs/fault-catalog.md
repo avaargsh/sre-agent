@@ -31,12 +31,12 @@ fault injection, model inference, training or write authority.
 
 | Source coverage | Cases | What exists |
 | --- | ---: | --- |
-| `oracle_lab` | 9 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding |
+| `oracle_lab` | 10 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding, wrong readiness probe port rollout |
 | `signal_lab` | 0 | No current signal-only case; the CrashLoop case now has an independent Oracle harness |
-| `synthetic` | 5 | Four paired test-only families and one synthetic OOM training family |
+| `synthetic` | 4 | Three paired test-only families and one synthetic OOM training family |
 | `planned` | 3 | Container creation error, node disk pressure and liveness restart storm |
 
-Eight Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
+Nine Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
 case has paired healthy and faulty clients rather than same-client recovery.
 An executable script may still fail in a real cluster. The audit deliberately
 reports `live_acceptance: NOT_ASSESSED` and `live_verified_case_count: null`,
@@ -53,6 +53,21 @@ as an additional fault case. The audit reuses the Episode loader across
 both files to reject duplicate IDs, cross-split family leakage and exact
 normalized observation leakage; it does not establish semantic near-duplicate
 freedom or independently authenticated provenance.
+
+## Wrong readiness probe port (source harness)
+
+The independent `go-wrong-port-kind` workflow uses a single-replica Recreate
+Deployment in a dedicated disposable Kind cluster. Only the readiness probe
+port changes (8080 → 18081 → 8080); the application remains directly healthy
+on 8080. The Python lab adapter verifies separate Pod identities, an unchanged
+Service, the kubelet Event witness, and independently captured EndpointSlice
+evidence. The source audit hashes the declared local Python import closure,
+fixture and RBAC files and inspects literal native command calls in the Python
+AST rather than counting shell comments. This is static inventory, not proof
+that the workflow ran. The paired readiness-port holdout remains test-only.
+
+The real Kind execution and fresh-runner artifact replay have not yet been
+verified. Use only the named disposable cluster, never a production cluster.
 
 ## Controlled CrashLoopBackOff recovery (source harness)
 

@@ -15,7 +15,8 @@ CATALOG = "benchmarks/fault-catalog.json"
 
 
 @pytest.fixture
-def module():
+def module(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     spec = importlib.util.spec_from_file_location("audit_fault_catalog", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -31,6 +32,10 @@ def staged(tmp_path):
         if record["lab"]:
             paths.update(record["lab"]["scripts"])
             paths.add(record["lab"]["workflow"])
+            if "python_entrypoint" in record["lab"]:
+                paths.add("scripts/audit_python_lab.py")
+                paths.add(record["lab"]["python_entrypoint"])
+                paths.update(record["lab"]["support_files"])
             for field in ("independent_evaluator", "fixture"):
                 if field in record["lab"]:
                     paths.add(record["lab"][field])
@@ -48,7 +53,7 @@ def rewrite(root, data):
 def test_inventory_reports_separate_maturity_levels(module):
     report = module.audit(REPO)
     assert report["target_count"] == 17
-    assert report["coverage_counts"] == {"oracle_lab": 9, "signal_lab": 0, "synthetic": 5, "planned": 3}
+    assert report["coverage_counts"] == {"oracle_lab": 10, "signal_lab": 0, "synthetic": 4, "planned": 3}
     assert report["synthetic_holdout_episodes"] == 12
     assert report["synthetic_training_episodes"] == 1
     assert report["unassigned_control_episodes"] == ["synthetic-unresolved-001"]
@@ -150,7 +155,8 @@ def test_missing_crashloop_support_rejected(module, staged, field):
 
 
 @pytest.mark.parametrize("case, family", [("scheduling-cpu", "holdout-scheduling-cpu"),
-                                           ("missing-pvc", "holdout-volume-missing-claim")])
+                                           ("missing-pvc", "holdout-volume-missing-claim"),
+                                           ("readiness-wrong-port", "holdout-readiness-port")])
 def test_scheduler_lab_retains_synthetic_holdout_identity(module, case, family):
     report = module.audit(REPO)
     row = next(r for r in report["cases"] if r["id"] == case)
@@ -158,3 +164,16 @@ def test_scheduler_lab_retains_synthetic_holdout_identity(module, case, family):
     assert row["dataset"] == {"kind": "paired_holdout", "family": family}
     assert len(row["episode_ids"]) == 2
     assert row["live_acceptance"] == "NOT_ASSESSED"
+
+
+@pytest.mark.parametrize("mutation", ["missing_dependency", "comment_only_command"])
+def test_wrong_port_python_source_dependency_gate(module, staged, mutation):
+    root, data = staged
+    row = next(r for r in data["cases"] if r["id"] == "readiness-wrong-port")
+    if mutation == "missing_dependency":
+        (root / "demo/go-endpoint/wrong_port_event.py").unlink()
+    else:
+        path = root / row["lab"]["python_entrypoint"]
+        path.write_text(path.read_text().replace("'evaluate-endpoints'", "'fake-command'") + "\n# evaluate-endpoints\n")
+    with pytest.raises((ValueError, OSError)):
+        module.audit(root)

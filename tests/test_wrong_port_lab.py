@@ -94,3 +94,26 @@ def test_native_synthetic_replay(tmp_path):
     obj['live_execution_authenticated'] = True
     (tmp_path / 'receipt.json').write_text(json.dumps(obj))
     with pytest.raises(ValueError): review(tmp_path, native)
+
+
+def test_stable_pod_accepts_only_list_typemeta_omission():
+    from copy import deepcopy
+    from wrong_port_lab import stable_pod
+    data, _, _ = evidence()
+    listed = data['during']['pod']
+    fetched = deepcopy(listed)
+    fetched.update(apiVersion='v1', kind='Pod')
+    stable_pod(listed, fetched)
+    stable_pod(fetched, fetched)
+    for field, value in [('uid', 'other'), ('resourceVersion', '99')]:
+        changed = deepcopy(fetched)
+        changed['metadata'][field] = value
+        with pytest.raises(ValueError): stable_pod(listed, changed)
+    for kind, version in [('Service', 'v1'), ('Pod', 'v2'), ('', 'v1')]:
+        changed = deepcopy(fetched)
+        changed.update(kind=kind, apiVersion=version)
+        with pytest.raises(ValueError): stable_pod(listed, changed)
+    changed = deepcopy(fetched)
+    changed['status']['conditions'][0]['status'] = 'True'
+    with pytest.raises(ValueError): stable_pod(listed, changed)
+    with pytest.raises(ValueError): stable_pod(listed, listed)

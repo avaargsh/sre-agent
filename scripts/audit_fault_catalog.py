@@ -17,6 +17,7 @@ import subprocess
 import sys
 
 from agentic_aiops.grpo_training import load_episodes_bytes
+from audit_python_lab import python_lab_commands
 
 CATALOG = "benchmarks/fault-catalog.json"
 DATASETS = {
@@ -130,7 +131,8 @@ def audit(repo):
                     row["dataset"].get("kind") == "paired_holdout"), "lab dataset must remain paired holdout")
             lab = row["lab"]
             base_keys = {"workflow", "scripts", "markers", "native_commands", "recovery_scope"}
-            require(type(lab) is dict and set(lab) in (base_keys, base_keys | {"independent_evaluator", "fixture"}),
+            require(type(lab) is dict and set(lab) in (base_keys, base_keys | {"independent_evaluator", "fixture"},
+                    base_keys | {"python_entrypoint", "support_files"}),
                     "unexpected lab fields")
             workflow = text(lab["workflow"])
             require(workflow.startswith(".github/workflows/") and workflow.endswith(".yml"),
@@ -146,11 +148,17 @@ def audit(repo):
                 script_texts.append(read(script).decode("utf-8"))
             for marker in string_list(lab["markers"]):
                 require(any(marker in content for content in script_texts), "missing lab case marker")
+            python_commands = set()
+            if "python_entrypoint" in lab:
+                read("scripts/audit_python_lab.py")
+                python_commands = python_lab_commands(text(lab["python_entrypoint"]),
+                    string_list(lab["support_files"]), script_texts, read)
             commands = string_list(lab["native_commands"])
             for command in commands:
                 identifier(command)
                 require(f'if args[0] == "{command}"' in native and
-                        any(command in content for content in script_texts),
+                        (command in python_commands if "python_entrypoint" in lab else
+                         any(command in content for content in script_texts)),
                         "missing registered or invoked native command")
             external_evaluator = False
             if "independent_evaluator" in lab:

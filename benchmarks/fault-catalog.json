@@ -266,13 +266,43 @@
       "id": "readiness-wrong-port",
       "title": "Readiness probe wrong port",
       "mechanism": "Probe targets wrong port, distinct from the sentinel-gated healthy endpoint experiment.",
-      "coverage": "synthetic",
-      "lab": null,
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-wrong-port-kind.yml",
+        "scripts": [
+          "demo/go-endpoint/wrong-port-kind.sh"
+        ],
+        "markers": [
+          "collect before",
+          "change_port 18081",
+          "collect during",
+          "change_port 8080",
+          "collect after"
+        ],
+        "native_commands": [
+          "capture-service-endpoints",
+          "replay-service-endpoints",
+          "diagnose-endpoints",
+          "evaluate-endpoints",
+          "capture-events",
+          "replay-events"
+        ],
+        "recovery_scope": "before_during_after",
+        "python_entrypoint": "demo/go-endpoint/wrong_port_lab.py",
+        "support_files": [
+          "demo/go-endpoint/wrong_port_event.py",
+          "demo/go-endpoint/wrong_port_event_capture.py",
+          "demo/go-endpoint/wrong_port_witness.py",
+          "demo/go-endpoint/wrong-port-fixtures.yaml",
+          "demo/go-endpoint/reader-role.yaml",
+          "demo/go-observe/sre-agent-event-rbac.yaml"
+        ]
+      },
       "dataset": {
         "kind": "paired_holdout",
         "family": "holdout-readiness-port"
       },
-      "next_gate": "Inject real wrong probe port, verify direct endpoint and probe failure, restore and verify recovery."
+      "next_gate": "Run exact disposable Kind rollout; verify actual kubelet wrong-port Warning, direct healthy and refused-port probes, Service recovery and downloaded native replay. Synthetic holdout remains test-only."
     },
     {
       "id": "invalid-app-config",

@@ -51,6 +51,19 @@ def phase(root, name):
     return data
 
 
+def stable_pod(listed, fetched):
+    # List items omit TypeMeta in the Kubernetes JSON representation. The
+    # independent GET must supply it. Only absent TypeMeta on the list item
+    # is normalized; every other field (including RV/status/spec) is exact.
+    require(type(listed) is dict and type(fetched) is dict, 'invalid Pod source')
+    expected = dict(listed)
+    for key, value in (('kind', 'Pod'), ('apiVersion', 'v1')):
+        require(fetched.get(key) == value and expected.get(key, value) == value,
+                'invalid Pod TypeMeta')
+        expected[key] = value
+    require(canonical(expected) == canonical(fetched), 'Pod changed during probes')
+
+
 def source(raw):
     return {'response_sha256': sha(raw), 'raw_response_base64': base64.b64encode(raw).decode('ascii')}
 
@@ -193,7 +206,11 @@ def collect_once(root, name, native, admin, proxy, api, ca, token):
     # Require stable workload/Service snapshots around the independent probes.
     for key, path in [('deployment', APPS + '/deployments/checkout-api'), ('pod', API + '/pods/' + pod['metadata']['name']),
                       ('service', API + '/services/checkout-api'), ('replicaset', APPS + '/replicasets/' + refs[0]['name'])]:
-        require(canonical(decode(get(path))) == canonical(data[key]), 'resource changed during probes')
+        fetched = decode(get(path))
+        if key == 'pod':
+            stable_pod(data[key], fetched)
+        else:
+            require(canonical(fetched) == canonical(data[key]), 'resource changed during probes')
     if name == 'during':
         observer_sources(raw, data)
         capture_events(data, root / 'events', native, api, ca, token, admin)
