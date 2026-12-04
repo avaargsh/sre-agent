@@ -9,6 +9,7 @@ on:
       - "internal/dnsoracle/**"
       - "internal/dnswire/**"
       - "tests/test_dns_probe_wire.py"
+      - "tests/test_dns_upstream_lab.py"
       - "cmd/sre-agent/dns_oracle.go"
       - "cmd/sre-agent/main.go"
       - "demo/go-dns/**"
@@ -18,6 +19,7 @@ on:
       - "internal/dnsoracle/**"
       - "internal/dnswire/**"
       - "tests/test_dns_probe_wire.py"
+      - "tests/test_dns_upstream_lab.py"
       - "cmd/sre-agent/dns_oracle.go"
       - "cmd/sre-agent/main.go"
       - "demo/go-dns/**"
@@ -27,6 +29,69 @@ permissions:
   contents: read
 
 jobs:
+  loopback-upstream-dns:
+    outputs:
+      receipt_sha256: ${{ steps.pin.outputs.receipt_sha256 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Real loopback upstream fault and independent witness review
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          python -m unittest discover -s tests -p test_dns_upstream_lab.py -v
+          mkdir "$RUNNER_TEMP/upstream-dns-proof"
+          python demo/go-dns/upstream_lab.py --out "$RUNNER_TEMP/upstream-dns-proof/proof.json"
+          python demo/go-dns/upstream_witness.py --proof "$RUNNER_TEMP/upstream-dns-proof/proof.json" > "$RUNNER_TEMP/upstream-dns-proof/receipt.json"
+      - name: Pin completed producer receipt
+        id: pin
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/upstream-dns-proof/receipt.json"
+          test -f "$receipt" && test ! -L "$receipt"
+          pin=$(sha256sum "$receipt" | cut -d ' ' -f1)
+          [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          printf 'receipt_sha256=%s\n' "$pin" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loopback-upstream-dns-${{ github.sha }}
+          path: ${{ runner.temp }}/upstream-dns-proof/
+          if-no-files-found: error
+  loopback-upstream-replay:
+    needs: loopback-upstream-dns
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: loopback-upstream-dns-${{ github.sha }}
+          path: ${{ runner.temp }}/upstream-dns-proof/
+      - name: Recheck original DNS and HTTP witnesses
+        env:
+          RECEIPT_PIN: ${{ needs.loopback-upstream-dns.outputs.receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          receipt="$RUNNER_TEMP/upstream-dns-proof/receipt.json"
+          test -f "$receipt" && test ! -L "$receipt"
+          [[ "$RECEIPT_PIN" =~ ^[0-9a-f]{64}$ ]]
+          test "$(sha256sum "$receipt" | cut -d ' ' -f1)" = "$RECEIPT_PIN"
+          python demo/go-dns/upstream_witness.py --proof "$RUNNER_TEMP/upstream-dns-proof/proof.json" > "$RUNNER_TEMP/upstream-dns-review.json"
+          cmp "$RUNNER_TEMP/upstream-dns-review.json" "$RUNNER_TEMP/upstream-dns-proof/receipt.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loopback-upstream-dns-review-${{ github.sha }}
+          path: ${{ runner.temp }}/upstream-dns-review.json
+          if-no-files-found: error
+
   isolated-client-dns-oracle:
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -52,3 +52,34 @@ This remains a client-resolver experiment. An NXDOMAIN packet proves only the re
 The DNS wire parser now preserves the Answer-section RR count and each record's owner, type, class, and relevant A address or CNAME target. It follows only a bounded, unambiguous CNAME chain rooted at the pinned question, rejects CNAME cycles, conflicting targets and unrelated A/CNAME owners, and rejects an A answer accompanying a non-zero RCODE. A CNAME-only response is not called NODATA: the system resolver may have followed the alias in a later exchange, while a failed lookup is classified separately from a genuinely empty Answer section. The additive `answer_metadata_version=dns-answer/v1` marker lets older `sre.dns-wire/v1` records without these fields remain replayable; the raw packet remains authoritative.
 
 The A-address projection is sorted and deduplicated in both implementations; `answer_count` and `answer_records` still retain duplicate resource records in packet order. The UDP receiver reads one byte beyond the 4096-byte validation limit to reject oversized datagrams instead of accepting a truncated valid-looking prefix. An oversized or malformed packet is invalid response evidence, not a timeout or a verified DNS RCODE.
+
+## Controlled loopback upstream experiment (component acceptance only)
+
+Run the dependency-free lab in an isolated local process:
+
+```bash
+proof_dir="$(mktemp -d)"
+python demo/go-dns/upstream_lab.py --out "$proof_dir/proof.json"
+python demo/go-dns/upstream_witness.py --proof "$proof_dir/proof.json" > "$proof_dir/receipt.json"
+python -m unittest discover -s tests -p test_dns_upstream_lab.py -v
+```
+
+The same caller process sends real UDP A queries to a fixed loopback forwarder
+(which rewrites transaction IDs), which in turn queries a fixed upstream socket.
+Only the upstream response mode changes: A → NXDOMAIN → A. A real HTTP server
+remains available by IP throughout; the caller uses the returned A address and
+original Host header for the DNS-dependent request, and does not attempt that
+request during NXDOMAIN. The independent reviewer recomputes DNS metadata from
+the frozen packets, binds both transactions and endpoints, checks separate
+forwarder/upstream/HTTP logs, and requires all three phases. Receipt SHA-256
+binds the original proof bytes. The CI component job uploads the capture and
+receipt, and a separate job independently replays the downloaded capture.
+
+This deliberately uses test-owned UDP and HTTP sockets on 127.0.0.1, not
+CoreDNS, the OS resolver, Kubernetes, or a live Pod. The witnesses are captured
+within the same local lab process (separate observation points, not independent
+trust domains). It does not establish source authenticity, production causality,
+execution authority, or live Kind recovery. The upstream-DNS fault catalog
+entry remains synthetic until the dedicated CoreDNS/Kind experiment is
+implemented and independently accepted. Do not change cluster-wide DNS or
+promote training or production claims from this component receipt.
