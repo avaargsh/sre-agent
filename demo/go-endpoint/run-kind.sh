@@ -2,7 +2,8 @@
 # G2g: disposable kind ONLY. All Deployment scaling below is test-admin
 # injection. SRE Agent owns only GET Service / LIST EndpointSlice in this lab.
 set -euo pipefail
-ROOT=/tmp/go-endpoint-proof
+unset PYTHONOPTIMIZE
+ROOT=${SRE_ENDPOINT_PROOF_DIR:-/tmp/go-endpoint-proof}
 # A proof directory belongs to exactly one run; never follow an existing
 # path or mix prior evidence with a new incident before touching Kubernetes.
 if ! (umask 077; mkdir -m 0700 "$ROOT"); then
@@ -17,10 +18,15 @@ if [[ "$(kubectl config current-context)" != "kind-golden-endpoint" ]] || ! kind
 fi
 # Use a private kubeconfig generated from this local Kind cluster rather than
 # trusting the caller's potentially stale or redirected current context.
-ADMIN="$(mktemp /tmp/go-endpoint-admin.XXXXXX)"
-trap 'rm -f "$ADMIN"' EXIT
+# All host-side credentials, binaries and proxy logs are private to the run.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/sre-endpoint.XXXXXX")"
+ADMIN="$WORK/admin.kubeconfig"
+trap 'rm -rf -- "$WORK"' EXIT
+umask 077
 kind get kubeconfig --name golden-endpoint > "$ADMIN"
 export KUBECONFIG="$ADMIN"
+# Atomically reserve a new lab namespace; never apply to a prior deployment.
+kubectl create namespace golden-demo
 kubectl apply -f demo/k8s/golden-stack.yaml
 kubectl apply -f demo/go-endpoint/reader-role.yaml
 kubectl apply -f demo/go-observe/sre-agent-event-rbac.yaml
@@ -31,7 +37,7 @@ kubectl -n golden-demo patch deploy/checkout-api --type=json \
 kubectl -n golden-demo rollout status deploy/checkout-api --timeout=180s
 kubectl -n golden-demo scale deploy/load-generator --replicas=1
 kubectl -n golden-demo rollout status deploy/load-generator --timeout=120s
-SRE_AGENT_BIN=/tmp/sre-agent-g2g
+SRE_AGENT_BIN="$WORK/sre-agent"
 go build -o "$SRE_AGENT_BIN" ./cmd/sre-agent
 
 SA=system:serviceaccount:golden-demo:sre-endpoint-reader
@@ -44,10 +50,10 @@ test "$(kubectl auth can-i list pods --as="$SA" -n golden-demo)" = no
 test "$(kubectl auth can-i create pods --subresource=exec --as="$SA" -n golden-demo)" = no
 
 SERVER="$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}')"
-kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > /tmp/go-endpoint-ca.crt
+kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$WORK/ca.crt"
 TOKEN="$(kubectl -n golden-demo create token sre-endpoint-reader --duration=35m)"
-OBS=/tmp/go-endpoint-observer.kubeconfig
-kubectl config --kubeconfig="$OBS" set-cluster endpoint-kind --server="$SERVER" --certificate-authority=/tmp/go-endpoint-ca.crt --embed-certs=true >/dev/null
+OBS="$WORK/observer.kubeconfig"
+kubectl config --kubeconfig="$OBS" set-cluster endpoint-kind --server="$SERVER" --certificate-authority="$WORK/ca.crt" --embed-certs=true >/dev/null
 kubectl config --kubeconfig="$OBS" set-credentials observer --token="$TOKEN" >/dev/null
 kubectl config --kubeconfig="$OBS" set-context observer --cluster=endpoint-kind --user=observer >/dev/null
 kubectl config --kubeconfig="$OBS" use-context observer >/dev/null
@@ -69,19 +75,25 @@ restore() {
     wait "$PROXY_PID" 2>/dev/null || true
   fi
   kubectl -n golden-demo scale deploy/checkout-api --replicas=2 >/dev/null 2>&1 || true
-  rm -f "$OBS" /tmp/go-endpoint-ca.crt "$ADMIN"
-  if [[ -n "$EVENT_SECRET_DIR" ]]; then rm -f "$EVENT_SECRET_DIR/token"; rmdir "$EVENT_SECRET_DIR"; fi
+  rm -rf -- "$WORK"
 }
 trap restore EXIT
 
-kubectl --kubeconfig="$OBS" proxy --address=127.0.0.1 --port=18001 >/tmp/go-endpoint-kube-proxy.log 2>&1 &
+kubectl --kubeconfig="$OBS" proxy --address=127.0.0.1 --port=0 >"$WORK/proxy.log" 2>&1 &
 PROXY_PID=$!
+PROXY_URL=""
 for attempt in $(seq 1 30); do
-  if curl --noproxy '*' -fsS http://127.0.0.1:18001/api/v1/namespaces/golden-demo/services/checkout-api >/dev/null; then break; fi
+  kill -0 "$PROXY_PID" 2>/dev/null || break
+  port="$(sed -n 's/^Starting to serve on 127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$WORK/proxy.log")"
+  if [[ "$port" =~ ^[0-9]{1,5}$ && "$port" -gt 0 && "$port" -le 65535 ]]; then
+    PROXY_URL="http://127.0.0.1:$port"
+    if curl --noproxy '*' -fsS "$PROXY_URL/api/v1/namespaces/golden-demo/services/checkout-api" >/dev/null; then break; fi
+  fi
   sleep 1
 done
-curl --noproxy '*' -fsS http://127.0.0.1:18001/api/v1/namespaces/golden-demo/services/checkout-api >/dev/null || {
-  cat /tmp/go-endpoint-kube-proxy.log >&2
+[[ -n "$PROXY_URL" ]] && kill -0 "$PROXY_PID" 2>/dev/null &&
+  curl --noproxy '*' -fsS "$PROXY_URL/api/v1/namespaces/golden-demo/services/checkout-api" >/dev/null || {
+  cat "$WORK/proxy.log" >&2
   exit 1
 }
 
@@ -112,7 +124,7 @@ capture_observer() {
   # Create-only, private capture/pin/receipt files. The lab pin records local
   # byte continuity immediately after capture, not independent provenance.
   (umask 077; set -o noclobber
-    "$SRE_AGENT_BIN" capture-service-endpoints --namespace golden-demo --service checkout-api --uid "$uid" --kube-api http://127.0.0.1:18001 --expected-target-port 8080 --expected-selector app=checkout-api --timeout 15s > "$capture" &&
+    "$SRE_AGENT_BIN" capture-service-endpoints --namespace golden-demo --service checkout-api --uid "$uid" --kube-api "$PROXY_URL" --expected-target-port 8080 --expected-selector app=checkout-api --timeout 15s > "$capture" &&
     python3 demo/go-endpoint/check_replay.py pin "$capture" > "$dir/observer-capture.sha256"
   ) || return 1
   pin="$(cat "$dir/observer-capture.sha256")" || return 1
@@ -271,7 +283,7 @@ episode={
 }
 (p/'episode.json').write_text(json.dumps(episode,sort_keys=True,indent=2)+'\n')
 PY
- /tmp/sre-agent-g2g diagnose-endpoints \
+ "$SRE_AGENT_BIN" diagnose-endpoints \
    --observed-service "$dir/observed-service.json" \
    --observed-endpointslices "$dir/observed-endpointslices.json" \
    --expected-target-port 8080 --expected-selector app=checkout-api \
@@ -281,7 +293,7 @@ PY
  python3 demo/go-endpoint/check_replay.py verify \
    "$dir/observer-capture.json" "$dir/observer-capture.sha256" \
    "$dir/observer-replay.json" "$dir/prediction.json" || return 1
- /tmp/sre-agent-g2g evaluate-endpoints \
+ "$SRE_AGENT_BIN" evaluate-endpoints \
    --episode "$dir/episode.json" --prediction "$dir/prediction.json" \
    --out "$dir/evaluation.json"
  python3 - "$dir" "$want" "$verdict" <<'PY'
@@ -375,12 +387,13 @@ test "$(kubectl auth can-i get deployments --as="$EVENT_SA" -n golden-demo)" = n
 test "$(kubectl auth can-i list secrets --as="$EVENT_SA" -n golden-demo)" = no
 test "$(kubectl auth can-i list events --as="$EVENT_SA" -n default)" = no
 test "$(kubectl auth can-i list events --as="$SA" -n golden-demo)" = no
-EVENT_SECRET_DIR="$(mktemp -d /tmp/go-endpoint-event-reader.XXXXXX)"
+EVENT_SECRET_DIR="$WORK/event-reader"
+mkdir -m 0700 "$EVENT_SECRET_DIR"
 (umask 077; kubectl -n golden-demo create token sre-agent-event-reader --duration=10m > "$EVENT_SECRET_DIR/token")
 capture_readiness_events() {
   python3 demo/go-endpoint/event_witness.py capture --parent "$READINESS" \
     --event-proof "$EVENT_ROOT" --native-cli "$SRE_AGENT_BIN" --phase "$1" \
-    --kube-api "$SERVER" --ca-file /tmp/go-endpoint-ca.crt --kube-token-file "$EVENT_SECRET_DIR/token"
+    --kube-api "$SERVER" --ca-file "$WORK/ca.crt" --kube-token-file "$EVENT_SECRET_DIR/token"
 }
 wait_ready positive "$READINESS/preflight.json"
 readiness_snapshot "$READINESS" before
@@ -412,9 +425,9 @@ python3 demo/go-endpoint/readiness_witness.py verify "$READINESS"
 judge "$READINESS" endpoint-readiness-001 NO_READY_ENDPOINTS NO_READY_ENDPOINTS_OBSERVED MATCHED_INJECTED_OUTAGE
 READINESS_PODS=()
 
-python3 - <<'PY'
-import json,pathlib
-base=pathlib.Path('/tmp/go-endpoint-proof/no-ready')
+python3 - "$ROOT/no-ready" <<'PY'
+import json,pathlib,sys
+base=pathlib.Path(sys.argv[1])
 e=json.loads((base/'episode.json').read_text())
 p=json.loads((base/'prediction.json').read_text())
 bad=dict(p);bad['ready_endpoints']=99
@@ -435,7 +448,7 @@ for variant in count recovery digest; do
     digest) episode="$FAULT/forged-digest.json" ;;
   esac
   set +e
-  /tmp/sre-agent-g2g evaluate-endpoints --episode "$episode" --prediction "$prediction" \
+  "$SRE_AGENT_BIN" evaluate-endpoints --episode "$episode" --prediction "$prediction" \
     --out "$FAULT/forged-$variant-evaluation.json" > "$FAULT/forged-$variant-log.txt" 2>&1
   rc=$?
   set -e

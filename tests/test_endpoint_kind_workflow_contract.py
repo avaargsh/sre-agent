@@ -69,3 +69,11 @@ def test_downloaded_event_witness_is_required_before_publication():
     assert lab.index('capture_readiness_events during') < lab.index('exec "$pod" -c checkout -- rm', lab.index('capture_readiness_events during'))
     assert 'create token sre-agent-event-reader' in lab
     assert 'list events --as="$SA"' in lab
+
+
+def test_local_transfer_native_replay_must_not_skip_in_hosted_go_job():
+    contracts = WORKFLOW.with_name("go.yml").read_text(encoding="utf-8")
+    assert "SRE_LOCAL_KIND_REPLAY=1" in contracts
+    assert "tests/test_endpoint_lab_oracle_recheck.py tests/test_local_kind_gate.py" in contracts
+    assert "::test_local_kind_review_transferred_endpoint PASSED" in contracts
+    assert "::test_real_native_dns_review PASSED" in contracts

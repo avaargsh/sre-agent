@@ -1,5 +1,6 @@
 """Prevent stale or redirected lab proof paths before touching Kubernetes."""
 from pathlib import Path
+import os
 import shlex
 import stat
 import subprocess
@@ -14,14 +15,15 @@ def preflight(root):
     start = source.index("set -euo pipefail")
     stop = source.index("kubectl apply -f demo/k8s/golden-stack.yaml")
     fragment = source[start:stop]
-    assert fragment.count("ROOT=/tmp/go-endpoint-proof") == 1
-    return fragment.replace("ROOT=/tmp/go-endpoint-proof", f"ROOT={shlex.quote(str(root))}")
+    return fragment
 
 
 def run(root, context="kind-golden-endpoint", cluster="golden-endpoint"):
     harness = f"kubectl() {{ printf '%s\\n' {shlex.quote(context)}; }}\nkind() {{ printf '%s\\n' {shlex.quote(cluster)}; }}\n"
     return subprocess.run(["bash", "-c", harness + preflight(root)], capture_output=True,
-                          text=True, timeout=5)
+                          text=True, timeout=5,
+                          env={**os.environ, "SRE_ENDPOINT_PROOF_DIR": str(root),
+                               "TMPDIR": str(root.parent)})
 
 
 def test_proof_root_starts_fresh_and_private(tmp_path):

@@ -57,8 +57,11 @@ jobs:
           set -euo pipefail
           SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent" \
           SRE_ENDPOINT_ORACLE_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
-            python -m pytest -v tests/test_endpoint_lab_oracle_recheck.py \
+          SRE_LOCAL_KIND_REPLAY=1 \
+            python -m pytest -v tests/test_endpoint_lab_oracle_recheck.py tests/test_local_kind_gate.py \
               | tee "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
+          grep -F '::test_local_kind_review_transferred_endpoint PASSED' "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
+          grep -F '::test_real_native_dns_review PASSED' "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
           SRE_ENDPOINT_EVENT_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent" \
             python -m pytest -v tests/test_endpoint_event_witness.py \
               | tee "$RUNNER_TEMP/sre-exact-go/endpoint-event-witness.log"

@@ -151,3 +151,9 @@ original smoke result (excluding build-only envelope fields). The
 separate download review and installation receipt record the result. These same-workflow pins
 are transport/integrity checks, not an external issuer signature,
 independent fault oracle or production approval.
+
+For operator-approved, real disposable Kind Endpoint and isolated-client
+DNS capture plus independent offline replay on another host, see
+`docs/local-kind-gate.md` in the exact source checkout.
+It is not part of the offline preview package and cannot substitute for
+hosted CI or the remaining release gates.

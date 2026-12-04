@@ -190,3 +190,52 @@ def test_render_gate_with_native_and_installed_cli(proof, native, tmp_path):
     command[command.index("--out")+1]=str(denied)
     result=subprocess.run(command,capture_output=True,timeout=45)
     assert result.returncode==3 and not result.stdout and not denied.exists()
+
+
+@pytest.mark.skipif(os.environ.get("SRE_LOCAL_KIND_REPLAY") != "1",
+                    reason="optional real native/wheel local Endpoint replay (synthetic Kubernetes snapshots)")
+def test_local_kind_review_transferred_endpoint(proof, native, tmp_path):
+    """Exercise the actual reviewer entrypoint with a full synthetic Event + Oracle proof."""
+    import shutil
+    from test_endpoint_event_witness import event, raw_list
+    import event_witness
+    repo = DEMO.parents[1]
+    scripts = repo / "scripts"
+    sys.path.insert(0, str(scripts))
+    try:
+        import local_kind_gate as local
+    finally:
+        sys.path.pop(0)
+    sha, tree = local.git(repo, "rev-parse", "HEAD"), local.git(repo, "rev-parse", "HEAD^{tree}")
+    source = local.revision(sha, tree)
+    events = proof / "readiness-events"
+    events.mkdir()
+    for phase in ("before", "during"):
+        directory = events / phase
+        directory.mkdir()
+        for i, n in enumerate((1, 2)):
+            row = event(uid=f"event-{n}", pod=f"checkout-{n}", count=1 if phase == "before" else 2)
+            raw = raw_list([row], "100" if phase == "before" else "200")
+            for suffix in ("raw.json", "admin.json"):
+                (directory / f"pod-{i}.{suffix}").write_bytes(raw)
+            report = event_witness.native_report(native, raw, f"checkout-{n}", f"pod-{n}")
+            (directory / f"pod-{i}.report.json").write_bytes(report)
+    receipt = event_witness.review(proof / "readiness", events, native)
+    (events / "receipt.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+    transfer = tmp_path / "transferred"
+    transfer.mkdir()
+    shutil.copytree(proof, transfer / "proof")
+    report = {"schema_version": local.CAPTURE_SCHEMA, "case": "endpoint", "source": source,
+              "status": "CAPTURED", "artifacts": local.inventory(transfer / "proof"),
+              "hosted_ci_verified": False, "source_authenticated": False,
+              "production_eligible": False}
+    local.publish_report(transfer / "capture.json", report)
+    pin = hashlib.sha256((transfer / "capture.json").read_bytes()).hexdigest()
+    out = tmp_path / "review"
+    result = local.review("endpoint", sha, tree, transfer, pin, out)
+    assert result["status"] == "LOCALLY_REPLAYED"
+    assert result["production_eligible"] is False
+    assert result["hosted_ci_verified"] is False
+    assert (out / "rca/rca-receipt.json").is_file()
+    assert (out / "endpoint-event-review.json").read_bytes() == (events / "receipt.json").read_bytes()
+    assert local.inventory(transfer / "proof") == report["artifacts"]
