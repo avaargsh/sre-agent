@@ -31,12 +31,12 @@ fault injection, model inference, training or write authority.
 
 | Source coverage | Cases | What exists |
 | --- | ---: | --- |
-| `oracle_lab` | 11 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding, wrong readiness probe port rollout, invalid application configuration with replacement Pods |
+| `oracle_lab` | 12 | Service targetPort, selector, scale-to-zero, readiness sentinel, client resolver, Calico egress denial, controlled CrashLoopBackOff/recovery, CPU scheduling and corrected replacement binding, missing PVC and same-Pod binding, wrong readiness probe port rollout, invalid application configuration with replacement Pods, bounded same-Pod container memory-limit OOM |
 | `signal_lab` | 0 | No current signal-only case; the CrashLoop case now has an independent Oracle harness |
-| `synthetic` | 3 | Two paired test-only families and one synthetic OOM training family |
+| `synthetic` | 2 | Two paired test-only families; the synthetic OOM training family is retained alongside its new lab source |
 | `planned` | 3 | Container creation error, node disk pressure and liveness restart storm |
 
-Ten Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
+Eleven Oracle lab cases have before/during/after harnesses (two scheduler-binding-only); the client-DNS
 case has paired healthy and faulty clients rather than same-client recovery.
 An executable script may still fail in a real cluster. The audit deliberately
 reports `live_acceptance: NOT_ASSESSED` and `live_verified_case_count: null`,
@@ -229,3 +229,27 @@ Replay with `pod-pvc-oracle.py verify --directory ... --expected-sha ...
 Kind evidence). No mount, storage I/O, workload health, production source
 authentication, live execution authentication, or execution authority is
 established by the receipt. The earlier paired holdout remains test-only.
+
+## Bounded container memory-limit failure (source harness)
+
+The dedicated `go-pod-memory-kind` workflow selects `memory-limit` in the
+existing same-Pod lifecycle harness, in its own disposable `sre-pod-memory`
+Kind cluster and namespace. The app has a 64 MiB memory limit and an exact
+pinned allocation program that touches at most 128 MiB. If the runtime does
+not kill it, the program exits 79 rather than manufacturing OOMKilled or 137.
+The witness has a 32 MiB limit and a separate container identity. The
+restricted observer may only GET the named Pod; injection/probing is admin-only.
+
+The independent Oracle requires the unchanged bounded Pod spec, a stable
+witness and Pod UID, a failed HTTP probe and kubelet BackOff with last
+termination **OOMKilled/137** during the fault, and healthy HTTP with a new
+app container after removing the sentinel. A recovered app must retain the
+OOMKilled signal as **historical only**, not as a current failure or verified
+generic root cause. The workflow pins the completed receipt separately from
+the downloaded artifact and replays the raw Pod/report bytes on a fresh runner.
+The source audit binds the scenario, fixture and replay entrypoint.
+
+Local subprocess RLIMIT_AS checks and synthetic native replay are not cgroup
+or kubelet OOM evidence. Real Kind execution and cross-runner proof have not
+yet been verified. The existing OOM Episode stays synthetic training only;
+this lab receipt is not automatically a training admission or production claim.

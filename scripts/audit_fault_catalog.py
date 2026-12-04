@@ -8,6 +8,7 @@ hashed; the source markers are static inventory checks, not acceptance proof.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 import hashlib
 import json
@@ -126,12 +127,15 @@ def audit(repo):
         counts[level] += 1
         episodes = []
         if level in ("oracle_lab", "signal_lab"):
-            # A lab case can retain its separately labelled paired synthetic holdout.
+            # A lab case can retain independently labelled synthetic Episodes.
+            # The dataset kind/split checks below are unchanged; source presence
+            # does not upgrade either dataset to observed fault evidence.
             require(row["dataset"] is None or (type(row["dataset"]) is dict and
-                    row["dataset"].get("kind") == "paired_holdout"), "lab dataset must remain paired holdout")
+                    row["dataset"].get("kind") in DATASETS), "lab dataset must remain explicitly synthetic")
             lab = row["lab"]
             base_keys = {"workflow", "scripts", "markers", "native_commands", "recovery_scope"}
             require(type(lab) is dict and set(lab) in (base_keys, base_keys | {"independent_evaluator", "fixture"},
+                    base_keys | {"independent_evaluator", "fixture", "lifecycle_scenario"},
                     base_keys | {"python_entrypoint", "support_files"},
                     base_keys | {"python_entrypoint", "support_files", "python_replay"}),
                     "unexpected lab fields")
@@ -156,12 +160,41 @@ def audit(repo):
                 python_commands = python_lab_commands(text(lab["python_entrypoint"]),
                     string_list(lab["support_files"]), script_texts, read,
                     replay_entry=replay_entry, workflow=workflow_text)
+            lifecycle_commands = set()
+            if "lifecycle_scenario" in lab:
+                scenario = identifier(lab["lifecycle_scenario"])
+                evaluator = text(lab["independent_evaluator"])
+                evaluator_source = read(evaluator).decode("utf-8")
+                require(re.search(r"^\s*POD_LIFECYCLE_SCENARIO:\s*" + re.escape(scenario) + r"\s*$",
+                                  workflow_text, re.MULTILINE) is not None
+                        and re.search(r"^\s*python3\s+" + re.escape(evaluator) + r"\s+verify\s+--scenario\s+"
+                                      + re.escape(scenario) + r"(?:\s|$)", workflow_text, re.MULTILINE) is not None
+                        and any(re.search(r"^\s*" + re.escape(scenario) + r"\)\s*$", script, re.MULTILINE)
+                                for script in script_texts), "missing lifecycle scenario invocation or replay")
+                # The native verifier is invoked indirectly by this Python Oracle,
+                # not by an inert shell comment naming a native command.
+                try:
+                    evaluator_ast = ast.parse(evaluator_source)
+                except SyntaxError as exc:
+                    raise ValueError("invalid lifecycle evaluator source") from exc
+                require(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
+                            and node.func.attr == "run" and node.args and isinstance(node.args[0], ast.List)
+                            and len(node.args[0].elts) >= 2
+                            and ast.dump(node.args[0].elts[0]) == ast.dump(ast.parse("str(native)", mode="eval").body)
+                            and isinstance(node.args[0].elts[1], ast.Constant)
+                            and node.args[0].elts[1].value == "verify-pod-report"
+                            for node in ast.walk(evaluator_ast)), "missing lifecycle native verify call")
+                lifecycle_commands.add("verify-pod-report")
             commands = string_list(lab["native_commands"])
+            if "lifecycle_scenario" in lab:
+                require({"capture-pod", "replay-pod", "verify-pod-report"} <= set(commands),
+                        "incomplete lifecycle native command inventory")
             for command in commands:
                 identifier(command)
                 require(f'if args[0] == "{command}"' in native and
                         (command in python_commands if "python_entrypoint" in lab else
-                         any(command in content for content in script_texts)),
+                         (command in lifecycle_commands or any(command in content for content in script_texts))),
                         "missing registered or invoked native command")
             external_evaluator = "python_replay" in lab
             if external_evaluator:

@@ -2,16 +2,28 @@
 # Test-admin injection is deliberately confined to this disposable Kind lab.
 set -euo pipefail
 umask 077
-context=kind-sre-pod-diagnosis
-ns=sre-crashloop-lab
-pod=recoverable-crash
+scenario=${POD_LIFECYCLE_SCENARIO:-crashloop}
+case "$scenario" in
+  crashloop)
+    cluster=sre-pod-diagnosis; ns=sre-crashloop-lab; pod=recoverable-crash
+    reader=crashloop-reader; fixture=demo/go-observe/pod-crashloop-fixtures.yaml
+    sentinel=/control/crash; body=sre-crashloop-ok
+    verdict=MATCHED_CONTROLLED_CRASHLOOP_RECOVERY ;;
+  memory-limit)
+    cluster=sre-pod-memory; ns=sre-memory-lab; pod=recoverable-memory
+    reader=memory-reader; fixture=demo/go-observe/pod-memory-fixtures.yaml
+    sentinel=/control/oom; body=sre-memory-ok
+    verdict=MATCHED_CONTROLLED_MEMORY_LIMIT_RECOVERY ;;
+  *) echo 'UNKNOWN: unsupported disposable lifecycle scenario' >&2; exit 2 ;;
+esac
+context=kind-$cluster
 oracle=demo/go-observe/pod-crashloop-oracle.py
 : "${EXPECTED_SHA:?expected checkout SHA required}"
 : "${PROOF_DIR:?new private artifact directory required}"
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test -z "$(git status --porcelain --untracked-files=normal)"
 test "$(kubectl config current-context)" = "$context"
-kind get clusters | grep -Fxq sre-pod-diagnosis
+kind get clusters | grep -Fxq "$cluster"
 test ! -e "$PROOF_DIR" && test ! -L "$PROOF_DIR"
 work=$(mktemp -d)
 proxy_pid=
@@ -25,19 +37,19 @@ cleanup() {
 trap cleanup EXIT
 # Obtain the admin config from the named Kind cluster itself, not an arbitrary
 # server in the operator's current kubeconfig. Never retain this credential.
-kind get kubeconfig --name sre-pod-diagnosis > "$work/admin.kubeconfig"
+kind get kubeconfig --name "$cluster" > "$work/admin.kubeconfig"
 mkdir -- "$PROOF_DIR"
 go build -o "$work/sre-agent" ./cmd/sre-agent
 k create namespace "$ns"
 created=1
-k -n "$ns" create -f demo/go-observe/pod-crashloop-fixtures.yaml
+k -n "$ns" create -f "$fixture"
 kubectl --kubeconfig "$work/admin.kubeconfig" --context "$context" -n "$ns" wait --for=condition=Ready "pod/$pod" --timeout=180s
 uid=$(k -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')
 [[ "$uid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]
 printf 'Independent admin-selected lab target: sha=%s namespace=%s pod=%s uid=%s\n' "$EXPECTED_SHA" "$ns" "$pod" "$uid"
 # The observer can only GET the named Pod. The admin-only witness performs
 # injection, probes and independent Pod/Event reads. Keep credentials outside artifacts.
-k -n "$ns" create token crashloop-reader --duration=15m > "$work/token"
+k -n "$ns" create token "$reader" --duration=15m > "$work/token"
 k config view --raw --minify --flatten -o json | python3 -c '
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -79,15 +91,15 @@ probe() {
   # A failed kubectl exec is NOT a failed app probe. The command must actually
   # run in the stable witness, and an unexpected response body is a hard error.
   witness sh -ec '
-    if [ -e /control/crash ]; then echo sentinel=present; else echo sentinel=absent; fi
+    if [ -e "$1" ]; then echo sentinel=present; else echo sentinel=absent; fi
     command -v wget >/dev/null
     if body=$(wget -q -T 2 -O - http://127.0.0.1:8080/); then
-      test "$body" = sre-crashloop-ok
+      test "$body" = "$2"
       echo probe=ok
     else
       echo probe=unreachable
     fi
-  '
+  ' sh "$sentinel" "$body"
 }
 capture_phase() {
   local phase=$1 candidate="$work/candidate" pin deadline=$((SECONDS + 360))
@@ -102,7 +114,7 @@ capture_phase() {
        k get --raw "/api/v1/namespaces/$ns/events?fieldSelector=involvedObject.uid%3D$uid&limit=128" > "$candidate/events.json"; then
       pin=$(sha256sum "$candidate/observer.json" | cut -d' ' -f1)
       if "$work/sre-agent" replay-pod --namespace "$ns" --pod "$pod" --uid "$uid" --sha256 "$pin" < "$candidate/observer.json" > "$candidate/report.json" &&
-         python3 "$oracle" phase --directory "$candidate" --phase "$phase" --uid "$uid" >/dev/null; then
+         python3 "$oracle" phase --scenario "$scenario" --directory "$candidate" --phase "$phase" --uid "$uid" >/dev/null; then
         # Move complete phase directory; no credentials or binaries included.
         mv -- "$candidate" "$PROOF_DIR/$phase"
         return 0
@@ -116,17 +128,17 @@ capture_phase() {
 }
 
 capture_phase before
-witness touch /control/crash
+witness touch "$sentinel"
 capture_phase during
-witness rm /control/crash
+witness rm "$sentinel"
 capture_phase after
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test -z "$(git status --porcelain --untracked-files=normal)"
 # Independently replay original source snapshots and the native diagnostic
 # reports. Write the receipt only after all gates succeed.
-python3 "$oracle" verify --directory "$PROOF_DIR" --uid "$uid" --expected-sha "$EXPECTED_SHA" \
+python3 "$oracle" verify --scenario "$scenario" --directory "$PROOF_DIR" --uid "$uid" --expected-sha "$EXPECTED_SHA" \
     --native "$work/sre-agent" > "$work/receipt.json"
 mv -- "$work/receipt.json" "$PROOF_DIR/receipt.json"
-python3 "$oracle" verify --directory "$PROOF_DIR" --uid "$uid" --expected-sha "$EXPECTED_SHA" \
+python3 "$oracle" verify --scenario "$scenario" --directory "$PROOF_DIR" --uid "$uid" --expected-sha "$EXPECTED_SHA" \
     --native "$work/sre-agent" >/dev/null
-echo 'PASS MATCHED_CONTROLLED_CRASHLOOP_RECOVERY (disposable lab only)'
+echo "PASS $verdict (disposable lab only)"

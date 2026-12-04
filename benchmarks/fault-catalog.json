@@ -357,13 +357,33 @@
       "id": "pod-memory-limit",
       "title": "Container memory limit OOM",
       "mechanism": "Memory limit exhaustion; current/last OOMKilled signal alone is not root-cause proof.",
-      "coverage": "synthetic",
-      "lab": null,
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-memory-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-crashloop-kind.sh"
+        ],
+        "markers": [
+          "capture_phase before",
+          "capture_phase during",
+          "capture_phase after",
+          "MATCHED_CONTROLLED_MEMORY_LIMIT_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-crashloop-oracle.py",
+        "fixture": "demo/go-observe/pod-memory-fixtures.yaml",
+        "lifecycle_scenario": "memory-limit"
+      },
       "dataset": {
         "kind": "synthetic_train",
         "family": "pod-memory-limit"
       },
-      "next_gate": "Reproduce safely in bounded disposable workload; separate current versus historical OOM and verify recovery independently."
+      "next_gate": "Run exact dedicated Kind memory-limit workflow; verify actual kubelet OOMKilled exit 137, stable Pod/witness, bounded app memory, failed HTTP probe and recovered app with historical-only OOM; independently replay downloaded evidence. Existing Episode remains synthetic training only."
     },
     {
       "id": "container-runtime-create",

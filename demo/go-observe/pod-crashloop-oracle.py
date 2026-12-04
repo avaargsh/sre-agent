@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline-replayable Oracle for one disposable, controlled CrashLoop lab.
+"""Offline-replayable Oracle for disposable same-Pod failure and recovery labs.
 
 The injector/admin and restricted observer are separate roles. This is not
 production evidence authentication, automatic remediation, or a generic RCA.
@@ -19,6 +19,12 @@ PHASES = ("before", "during", "after")
 FILES = ("admin-before.json", "observer.json", "probe.txt", "admin-after.json",
          "events.json", "report.json")
 MAX_BYTES = 2 << 20
+SCENARIOS = {
+    "crashloop": (NAMESPACE, POD, 42, "Error", "sre.crashloop-lab/v1", "MATCHED_CONTROLLED_CRASHLOOP_RECOVERY"),
+    "memory-limit": ("sre-memory-lab", "recoverable-memory", 137, "OOMKilled",
+                     "sre.memory-limit-lab/v1", "MATCHED_CONTROLLED_MEMORY_LIMIT_RECOVERY"),
+}
+MEMORY_INJECTOR_SHA256 = "30231e80feca6f3315efcdb5c4a1162af53cd67800677b63f5e65ed386f1abfa"
 
 
 def require(ok, message):
@@ -61,9 +67,11 @@ def exact_inventory(path, expected):
             and {p.name for p in path.iterdir()} == set(expected), "unexpected evidence inventory")
 
 
-def target(uid):
+def target(uid, scenario="crashloop"):
+    require(scenario in SCENARIOS, "unknown lifecycle scenario")
+    namespace, pod, *_ = SCENARIOS[scenario]
     require(re.fullmatch(r"[A-Za-z0-9._-]{1,128}", uid) is not None, "invalid expected Pod UID")
-    return {"Namespace": NAMESPACE, "Name": POD, "UID": uid}
+    return {"Namespace": namespace, "Name": pod, "UID": uid}
 
 
 def rv(meta):
@@ -83,7 +91,8 @@ def running(status):
             and status["ready"] is True)
 
 
-def event_uids(raw, uid):
+def event_uids(raw, uid, scenario="crashloop"):
+    namespace, pod, *_ = SCENARIOS[scenario]
     events = strict(raw)
     require(events["apiVersion"] == "v1" and events["kind"] == "EventList", "expected core/v1 EventList")
     meta = events["metadata"]
@@ -96,9 +105,9 @@ def event_uids(raw, uid):
         ref = item["involvedObject"]
         em = item["metadata"]
         eid = em["uid"]
-        require(type(eid) is str and bool(eid) and eid not in seen and em["namespace"] == NAMESPACE
+        require(type(eid) is str and bool(eid) and eid not in seen and em["namespace"] == namespace
                 and (ref["apiVersion"], ref["kind"], ref["namespace"], ref["name"], ref["uid"])
-                == ("v1", "Pod", NAMESPACE, POD, uid), "Event identity mismatch")
+                == ("v1", "Pod", namespace, pod, uid), "Event identity mismatch")
         seen.add(eid)
         reporters = {source for source in (item.get("source", {}).get("component"),
                                            item.get("reportingComponent")) if source}
@@ -110,9 +119,49 @@ def event_uids(raw, uid):
     return sorted(matches)
 
 
-def capture_phase(path, name, uid):
+def memory_spec(spec):
+    """Admit only the pinned, bounded, non-privileged two-container fixture."""
+    require(spec.get("automountServiceAccountToken") is False
+            and spec.get("serviceAccountName") == "memory-workload"
+            and not any(spec.get(key) for key in ("hostNetwork", "hostPID", "hostIPC", "initContainers",
+                                                   "ephemeralContainers", "resources")), "unsafe memory-lab Pod spec")
+    volumes = spec["volumes"]
+    require(type(volumes) is list and len(volumes) == 1 and set(volumes[0]) == {"name", "emptyDir"}
+            and volumes[0]["name"] == "control" and volumes[0]["emptyDir"].get("sizeLimit") == "1Mi"
+            and volumes[0]["emptyDir"].get("medium", "") == "", "unsafe memory-lab volume")
+    for container in spec["containers"]:
+        app = container["name"] == "app"
+        memory, request_cpu, limit_cpu = ("64Mi", "50m", "250m") if app else ("32Mi", "10m", "100m")
+        require(container["resources"] == {"requests": {"cpu": request_cpu, "memory": memory},
+                                           "limits": {"cpu": limit_cpu, "memory": memory}},
+                "memory-lab resource bounds changed")
+        security = container["securityContext"]
+        require(security.get("allowPrivilegeEscalation") is False and not security.get("privileged")
+                and security.get("capabilities") == {"drop": ["ALL"]}
+                and not any(container.get(key) for key in ("args", "env", "envFrom", "lifecycle", "livenessProbe",
+                                                            "startupProbe", "volumeDevices", "ports")),
+                "unsafe memory-lab container")
+        mounts = container["volumeMounts"]
+        require(type(mounts) is list and len(mounts) == 1 and mounts[0]["name"] == "control"
+                and mounts[0]["mountPath"] == "/control" and mounts[0].get("readOnly", False) is app
+                and not any(mounts[0].get(key) for key in ("subPath", "subPathExpr", "mountPropagation")),
+                "memory-lab witness mount changed")
+        command = container["command"]
+        if app:
+            require(container["image"] == "python:3.12-alpine" and type(command) is list and len(command) == 4
+                    and command[:3] == ["python", "-u", "-c"] and type(command[3]) is str
+                    and digest(command[3].encode()) == MEMORY_INJECTOR_SHA256,
+                    "memory-lab allocation program changed")
+        else:
+            require(container["image"] == "busybox:1.36.1" and command == ["sh", "-c", "sleep 3600"],
+                    "memory-lab witness program changed")
+
+
+def capture_phase(path, name, uid, scenario="crashloop"):
     require(name in PHASES, "unknown phase")
-    expected = target(uid)
+    expected = target(uid, scenario)
+    namespace, pod_name, exit_code, termination_reason, *_ = SCENARIOS[scenario]
+    memory = scenario == "memory-limit"
     exact_inventory(path, FILES)
     evidence = {filename: read(path / filename) for filename in FILES}
     pod = strict(evidence["observer.json"])
@@ -122,12 +171,14 @@ def capture_phase(path, name, uid):
                 for filename in ("admin-before.json", "admin-after.json")), "independent Pod snapshot changed")
     meta = pod["metadata"]
     require(pod["apiVersion"] == "v1" and pod["kind"] == "Pod"
-            and (meta["namespace"], meta["name"], meta["uid"]) == (NAMESPACE, POD, uid)
+            and (meta["namespace"], meta["name"], meta["uid"]) == (namespace, pod_name, uid)
             and not meta.get("deletionTimestamp"), "Pod identity mismatch")
     version = rv(meta)
     spec, status = pod["spec"], pod["status"]
     require(spec["restartPolicy"] == "Always" and sorted(c["name"] for c in spec["containers"]) == ["app", "witness"]
             and status["phase"] == "Running", "unexpected Pod spec or phase")
+    if memory:
+        memory_spec(spec)
     entries = status["containerStatuses"]
     require(type(entries) is list and len(entries) == 2 and sorted(c["name"] for c in entries) == ["app", "witness"],
             "incomplete container statuses")
@@ -138,13 +189,15 @@ def capture_phase(path, name, uid):
     witness_id = witness["containerID"]
     require(running(witness) and restart(witness) == 0 and type(witness_id) is str and bool(witness_id),
             "witness must remain running and never restart")
-    backoffs = event_uids(evidence["events.json"], uid)
+    backoffs = event_uids(evidence["events.json"], uid, scenario)
+    if memory:
+        require(not witness.get("lastState"), "witness has unexpected prior termination")
     if name == "during":
         previous = app["lastState"]["terminated"]
         require(set(app["state"]) == {"waiting"} and app["state"]["waiting"]["reason"] == "CrashLoopBackOff"
                 and app["ready"] is False and app_restarts > 0 and type(previous["exitCode"]) is int
-                and previous["exitCode"] == 42 and previous["reason"] == "Error" and bool(backoffs),
-                "missing controlled CrashLoop, exit 42 or kubelet BackOff")
+                and previous["exitCode"] == exit_code and previous["reason"] == termination_reason and bool(backoffs),
+                "missing controlled termination or kubelet BackOff")
         require(evidence["probe.txt"] == b"sentinel=present\nprobe=unreachable\n", "fault probe did not fail")
         findings = [{"container": "app", "code": "CrashLoopBackOff", "temporal_scope": "current"}]
         state = "SIGNALS_PRESENT"
@@ -155,6 +208,20 @@ def capture_phase(path, name, uid):
             require(not backoffs, "baseline already contains kubelet BackOff")
         require(evidence["probe.txt"] == b"sentinel=absent\nprobe=ok\n", "healthy probe did not succeed")
         findings, state = [], "UNKNOWN"
+    if memory:
+        if name == "before":
+            require(not app.get("lastState"), "baseline contains historical termination")
+            last_oom = None
+        else:
+            previous = app["lastState"]["terminated"]
+            require(type(previous["exitCode"]) is int and previous["exitCode"] == 137
+                    and previous["reason"] == "OOMKilled", "no OOMKilled exit 137 history")
+            last_oom = 137
+            # A recovered, running app must retain only the historical OOM signal;
+            # during BackOff the current finding describes the restart delay, not
+            # a currently terminated container or verified generic root cause.
+            findings.append({"container": "app", "code": "OOMKilled", "temporal_scope": "historical"})
+            state = "SIGNALS_PRESENT"
 
     report = strict(evidence["report.json"])
     assessment = report["assessment"]
@@ -166,32 +233,40 @@ def capture_phase(path, name, uid):
     observation = {"resource_version": version, "spec_sha256": digest(canonical(spec).encode()),
             "app_restart_count": app_restarts, "app_container_id": app_id, "witness_container_id": witness_id,
             "backoff_event_uids": backoffs, "sha256": {filename: digest(raw) for filename, raw in evidence.items()}}
+    if memory:
+        image_ids = [app.get("imageID"), witness.get("imageID")]
+        require(all(type(value) is str and len(value) <= 512
+                    and re.search(r"sha256:[a-f0-9]{64}\Z", value) for value in image_ids),
+                "missing immutable memory-lab image identity")
+        observation.update(memory_limit_bytes=64 * 1024 * 1024, last_oom_exit_code=last_oom,
+                           app_image_id=image_ids[0], witness_image_id=image_ids[1])
     return observation, evidence
 
 
-def phase(path, name, uid):
-    observation, _ = capture_phase(path, name, uid)
+def phase(path, name, uid, scenario="crashloop"):
+    observation, _ = capture_phase(path, name, uid, scenario)
     return observation
 
 
-def native_verify(native, uid, observation, evidence):
+def native_verify(native, uid, observation, evidence, scenario="crashloop"):
+    namespace, pod, *_ = SCENARIOS[scenario]
     # The receipt's hashes name this captured byte snapshot, not whatever
     # files happen to exist by the time the independent process opens them.
     with tempfile.TemporaryDirectory(prefix="sre-crashloop-replay-") as directory:
         report_path = Path(directory) / "report.json"
         report_path.write_bytes(evidence["report.json"])
-        result = subprocess.run([str(native), "verify-pod-report", "--namespace", NAMESPACE, "--pod", POD,
+        result = subprocess.run([str(native), "verify-pod-report", "--namespace", namespace, "--pod", pod,
                                  "--uid", uid, "--sha256", observation["sha256"]["observer.json"],
                                  "--report", str(report_path)],
                                 input=evidence["observer.json"], capture_output=True, timeout=10)
     require(result.returncode == 0 and result.stdout == b"STRUCTURALLY_LINKED\n", "native replay rejected")
 
 
-def capture_observations(root, uid):
+def capture_observations(root, uid, scenario="crashloop"):
     inventory = {p.name for p in root.iterdir()}
     require(not root.is_symlink() and inventory in (set(PHASES), set(PHASES) | {"receipt.json"}),
             "unexpected experiment inventory")
-    captures = {name: capture_phase(root / name, name, uid) for name in PHASES}
+    captures = {name: capture_phase(root / name, name, uid, scenario) for name in PHASES}
     observations = {name: capture[0] for name, capture in captures.items()}
     before, during, after = (observations[name] for name in PHASES)
     require(len({row["resource_version"] for row in observations.values()}) == 3
@@ -200,19 +275,23 @@ def capture_observations(root, uid):
             and before["app_container_id"] != after["app_container_id"]
             and before["app_restart_count"] < during["app_restart_count"] <= after["app_restart_count"],
             "no stable-witness restart progression")
+    if scenario == "memory-limit":
+        require(after["app_container_id"] != during["app_container_id"], "recovered app did not replace failed container")
+        require(all(len({row[key] for row in observations.values()}) == 1
+                    for key in ("app_image_id", "witness_image_id")), "memory-lab image identity changed")
     return observations, {name: capture[1] for name, capture in captures.items()}
 
 
-def collect_observations(root, uid):
-    observations, _ = capture_observations(root, uid)
+def collect_observations(root, uid, scenario="crashloop"):
+    observations, _ = capture_observations(root, uid, scenario)
     return observations
 
 
-def review(root, uid, sha, native):
+def review(root, uid, sha, native, scenario="crashloop"):
     require(re.fullmatch(r"[a-f0-9]{40}", sha) is not None, "invalid expected checkout")
-    observations, snapshots = capture_observations(root, uid)
+    observations, snapshots = capture_observations(root, uid, scenario)
     for name, observation in observations.items():
-        native_verify(native, uid, observation, snapshots[name])
+        native_verify(native, uid, observation, snapshots[name], scenario)
     # Detect persistent changes during replay before emitting a receipt. The
     # native check above still uses captured bytes even if a change is transient.
     for name, evidence in snapshots.items():
@@ -220,8 +299,9 @@ def review(root, uid, sha, native):
         exact_inventory(path, FILES)
         require(all(read(path / filename) == raw for filename, raw in evidence.items()),
                 "evidence changed during replay")
-    receipt = {"schema_version": "sre.crashloop-lab/v1", "git_sha": sha, "target": target(uid),
-               "observations": observations, "verdict": "MATCHED_CONTROLLED_CRASHLOOP_RECOVERY",
+    _, _, _, _, schema, verdict = SCENARIOS[scenario]
+    receipt = {"schema_version": schema, "git_sha": sha, "target": target(uid, scenario),
+               "observations": observations, "verdict": verdict,
                "native_reports_replayed": True, "source_authenticated": False,
                "live_execution_authenticated": False,
                "production_eligible": False, "execution_authorized": False}
@@ -236,20 +316,21 @@ def main():
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--uid", required=True)
     parser.add_argument("--phase", choices=PHASES)
+    parser.add_argument("--scenario", choices=SCENARIOS, default="crashloop")
     parser.add_argument("--expected-sha")
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "phase":
             require(args.phase is not None, "phase required")
-            result = phase(args.directory, args.phase, args.uid)
+            result = phase(args.directory, args.phase, args.uid, args.scenario)
         else:
             require(args.expected_sha is not None and args.native is not None, "exact SHA and native verifier required")
-            result = review(args.directory, args.uid, args.expected_sha, args.native.resolve(strict=True))
+            result = review(args.directory, args.uid, args.expected_sha, args.native.resolve(strict=True), args.scenario)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError, RecursionError, subprocess.SubprocessError) as exc:
-        print("UNKNOWN: crashloop lab evidence rejected: " + str(exc), file=sys.stderr)
+        print("UNKNOWN: lifecycle lab evidence rejected: " + str(exc), file=sys.stderr)
         return 3
 
 

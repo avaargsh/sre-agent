@@ -53,7 +53,7 @@ def rewrite(root, data):
 def test_inventory_reports_separate_maturity_levels(module):
     report = module.audit(REPO)
     assert report["target_count"] == 17
-    assert report["coverage_counts"] == {"oracle_lab": 11, "signal_lab": 0, "synthetic": 3, "planned": 3}
+    assert report["coverage_counts"] == {"oracle_lab": 12, "signal_lab": 0, "synthetic": 2, "planned": 3}
     assert report["synthetic_holdout_episodes"] == 12
     assert report["synthetic_training_episodes"] == 1
     assert report["unassigned_control_episodes"] == ["synthetic-unresolved-001"]
@@ -195,5 +195,46 @@ def test_invalid_config_source_dependency_gate(module, staged, mutation):
     else:
         row["lab"]["native_commands"].remove("replay-events")
         rewrite(root, data)
+    with pytest.raises((ValueError, OSError)):
+        module.audit(root)
+
+
+def test_memory_lab_retains_synthetic_training_identity(module):
+    report = module.audit(REPO)
+    row = next(r for r in report["cases"] if r["id"] == "pod-memory-limit")
+    assert row["coverage"] == "oracle_lab"
+    assert row["dataset"] == {"kind": "synthetic_train", "family": "pod-memory-limit"}
+    assert len(row["episode_ids"]) == 1
+    assert row["live_acceptance"] == "NOT_ASSESSED"
+    assert report["model_training_verified"] is False
+    assert row["lab"]["fixture"] in report["source_sha256"]
+
+
+@pytest.mark.parametrize("mutation", ["missing_fixture", "wrong_mode", "missing_replay", "comment_only_replay", "missing_native_verify",
+                                          "comment_only_native_verify", "missing_native_declaration"])
+def test_memory_lab_source_gate(module, staged, mutation):
+    root, data = staged
+    row = next(r for r in data["cases"] if r["id"] == "pod-memory-limit")
+    if mutation == "missing_fixture":
+        (root / row["lab"]["fixture"]).unlink()
+    elif mutation == "missing_native_declaration":
+        row["lab"]["native_commands"].remove("verify-pod-report")
+        rewrite(root, data)
+    elif mutation in {"missing_native_verify", "comment_only_native_verify"}:
+        path = root / row["lab"]["independent_evaluator"]
+        text = path.read_text().replace('"verify-pod-report"', '"fake-command"')
+        if mutation == "comment_only_native_verify":
+            text += '\n# subprocess.run([str(native), "verify-pod-report"])\n'
+        path.write_text(text)
+    else:
+        path = root / row["lab"]["workflow"]
+        text = path.read_text()
+        if mutation == "wrong_mode":
+            text = text.replace("POD_LIFECYCLE_SCENARIO: memory-limit", "POD_LIFECYCLE_SCENARIO: crashloop")
+        elif mutation == "missing_replay":
+            text = text.replace("verify --scenario memory-limit", "verify --scenario crashloop")
+        else:
+            text = text.replace("python3 demo/go-observe/pod-crashloop-oracle.py verify", "# python3 demo/go-observe/pod-crashloop-oracle.py verify")
+        path.write_text(text)
     with pytest.raises((ValueError, OSError)):
         module.audit(root)
