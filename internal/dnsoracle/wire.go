@@ -25,8 +25,8 @@ type DNSWireObservation struct {
 	AnswerAddresses []string "json:\"answer_addresses\""
 	ResponseSHA256  string "json:\"response_sha256\""
 	ResponseBase64  string "json:\"response_base64\""
-	Error               string
-	TransportErrorKind   string "json:\"error\""
+	Error               string "json:\"error\""
+	TransportErrorKind   string "json:\"transport_error_kind,omitempty\""
 }
 
 func firstNameserver(resolver string) string {
