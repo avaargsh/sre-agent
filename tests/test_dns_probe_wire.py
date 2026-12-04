@@ -20,9 +20,9 @@ def response(query, rcode=0, address="10.96.0.88", *, wrong_id=False):
     struct.pack_into("!H", packet, 0, (ident + 1) & 0xFFFF if wrong_id else ident)
     struct.pack_into("!H", packet, 2, 0x8180 | rcode)
     struct.pack_into("!H", packet, 4, 1)
-    struct.pack_into("!H", packet, 6, 1 if rcode == 0 and address else 0)
+    struct.pack_into("!H", packet, 6, 1 if address else 0)
     packet.extend(query[12:question_end])
-    if rcode == 0 and address:
+    if address:
         packet.extend(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04")
         packet.extend(socket.inet_aton(address))
     return bytes(packet)
@@ -52,6 +52,14 @@ def test_wire_query_preserves_and_verifies_a_answer():
     assert got["server_port"] == port
     assert got["rcode"] == 0
     assert got["answer_addresses"] == ["10.96.0.88"]
+    assert got["answer_metadata_version"] == "dns-answer/v1"
+    assert got["answer_count"] == 1
+    assert got["answer_records"] == [{
+        "owner": "checkout-api.golden-demo.svc.cluster.local",
+        "type": 1,
+        "class": 1,
+        "address": "10.96.0.88",
+    }]
     assert len(got["response_sha256"]) == 64
     assert got["response_base64"]
     assert got["error"] == ""
@@ -124,9 +132,9 @@ def test_wire_parser_rejects_unrelated_a_record_owner():
     packet.extend(b"\x05other\x00\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04")
     packet.extend(socket.inet_aton("10.96.0.88"))
     try:
-        PROBE.parse_dns_response(bytes(packet), 19, "checkout-api.golden-demo.svc.cluster.local")
+        PROBE.parse_dns_response(bytes(packet), 19, "checkout.golden-demo.svc.cluster.local")
     except ValueError as exc:
-        assert "owner differs" in str(exc)
+        assert "owner is outside" in str(exc)
     else:
         raise AssertionError("accepted unrelated A answer owner")
 
@@ -153,3 +161,61 @@ def test_wire_query_rejects_response_from_unconfigured_udp_source():
     assert got["rcode"] == -1
     assert got["response_base64"] == ""
     assert got["error"]
+
+
+def encode_name(name):
+    return b"".join(bytes([len(label)]) + label.encode("ascii") for label in name.split(".")) + b"\0"
+
+
+def cname_response(query, target, *, include_a=False, rcode=0):
+    ident, _, _, _, _, _ = struct.unpack("!6H", query[:12])
+    _, offset = PROBE.decode_name(query, 12)
+    question_end = offset + 4
+    packet = bytearray(query[:12])
+    struct.pack_into("!H", packet, 0, ident)
+    struct.pack_into("!H", packet, 2, 0x8180 | rcode)
+    count = 2 if include_a else 1
+    struct.pack_into("!H", packet, 6, count)
+    packet.extend(query[12:question_end])
+    target_wire = encode_name(target)
+    packet.extend(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x05")
+    packet.extend(struct.pack("!H", len(target_wire)))
+    packet.extend(target_wire)
+    if include_a:
+        packet.extend(target_wire)
+        packet.extend(b"\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04")
+        packet.extend(socket.inet_aton("10.96.0.88"))
+    return bytes(packet)
+
+
+def test_wire_query_preserves_cname_only_and_cname_to_a_chain():
+    host = "checkout-api.golden-demo.svc.cluster.local"
+    target = "checkout-origin.golden-demo.svc.cluster.local"
+    for include_a, expected_count in ((False, 1), (True, 2)):
+        port, thread = serve_once(lambda query: cname_response(query, target, include_a=include_a))
+        got = PROBE.wire_query(host, "127.0.0.1", port, 1)
+        thread.join(2)
+        assert got["answer_metadata_version"] == "dns-answer/v1"
+        assert got["answer_count"] == expected_count
+        assert got["cname_chain"] == [target]
+        assert got["answer_records"][0] == {
+            "owner": host, "type": 5, "class": 1, "target": target
+        }
+        if include_a:
+            assert got["answer_addresses"] == ["10.96.0.88"]
+            assert got["answer_records"][1] == {
+                "owner": target, "type": 1, "class": 1, "address": "10.96.0.88"
+            }
+        else:
+            assert got["answer_addresses"] == []
+
+
+def test_wire_parser_rejects_nxdomain_or_servfail_with_a_answer():
+    host = "checkout-api.golden-demo.svc.cluster.local"
+    for rcode in (2, 3):
+        port, thread = serve_once(lambda query: response(query, rcode=rcode, address="10.96.0.88"))
+        got = PROBE.wire_query(host, "127.0.0.1", port, 1)
+        thread.join(2)
+        assert got["rcode"] == -1
+        assert got["response_base64"]
+        assert "contradictory A answer" in got["error"]

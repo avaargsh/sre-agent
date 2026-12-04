@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -15,18 +16,22 @@ import (
 )
 
 type DNSWireObservation struct {
-	SchemaVersion   string "json:\"schema_version\""
-	Server          string "json:\"server\""
-	ServerPort      int    "json:\"server_port\""
-	QueryID         int    "json:\"query_id\""
-	QueryName       string "json:\"query_name\""
-	QueryType       string "json:\"query_type\""
-	RCode           int    "json:\"rcode\""
-	AnswerAddresses []string "json:\"answer_addresses\""
-	ResponseSHA256  string "json:\"response_sha256\""
-	ResponseBase64  string "json:\"response_base64\""
-	Error               string "json:\"error\""
-	TransportErrorKind   string "json:\"transport_error_kind,omitempty\""
+	SchemaVersion string `json:"schema_version"`
+	Server string `json:"server"`
+	ServerPort int `json:"server_port"`
+	QueryID int `json:"query_id"`
+	QueryName string `json:"query_name"`
+	QueryType string `json:"query_type"`
+	RCode int `json:"rcode"`
+	AnswerAddresses []string `json:"answer_addresses"`
+	AnswerMetadataVersion string `json:"answer_metadata_version,omitempty"`
+	AnswerCount int `json:"answer_count,omitempty"`
+	AnswerRecords []dnswire.AnswerRecord `json:"answer_records,omitempty"`
+	CNAMEChain []string `json:"cname_chain,omitempty"`
+	ResponseSHA256 string `json:"response_sha256"`
+	ResponseBase64 string `json:"response_base64"`
+	Error string `json:"error"`
+	TransportErrorKind string `json:"transport_error_kind,omitempty"`
 }
 
 func firstNameserver(resolver string) string {
@@ -50,6 +55,12 @@ func validateDNSWire(p Probe) error {
 		w.QueryName != p.Host || w.QueryType != "A" || len(w.Error) > 512 ||
 		len(w.AnswerAddresses) > 32 {
 		return errors.New("invalid or unbound DNS wire observation")
+	}
+	if w.AnswerMetadataVersion != "" && w.AnswerMetadataVersion != "dns-answer/v1" {
+		return errors.New("unknown DNS Answer-section metadata version")
+	}
+	if w.AnswerMetadataVersion == "" && (w.AnswerCount != 0 || len(w.AnswerRecords) != 0 || len(w.CNAMEChain) != 0) {
+		return errors.New("partial DNS Answer-section metadata")
 	}
 	if w.ResponseBase64 == "" {
 		if w.RCode != -1 || w.ResponseSHA256 != "" || len(w.AnswerAddresses) != 0 || w.Error == "" {
@@ -94,10 +105,18 @@ func validateDNSWire(p Probe) error {
 	if int(parsed.RCode) != w.RCode || !sameStrings(parsed.Answers, w.AnswerAddresses) {
 		return errors.New("DNS response RCODE or A answers disagree with raw packet")
 	}
+	if w.AnswerMetadataVersion == "dns-answer/v1" &&
+		(w.AnswerCount != parsed.AnswerCount ||
+			!reflect.DeepEqual(w.AnswerRecords, parsed.AnswerRecords) ||
+			!reflect.DeepEqual(w.CNAMEChain, parsed.CNAMEChain)) {
+		return errors.New("DNS Answer-section metadata disagrees with raw packet")
+	}
 	switch w.RCode {
 	case 0:
 		if len(w.AnswerAddresses) == 0 && p.DNSOK {
-			return errors.New("NOERROR/NODATA contradicts successful A lookup")
+			if len(parsed.CNAMEChain) == 0 || len(p.DNSAddresses) == 0 || p.DNSError != "" {
+				return errors.New("NOERROR without an A answer contradicts successful resolver lookup")
+			}
 		}
 		if len(w.AnswerAddresses) > 0 && (!p.DNSOK || !sameStrings(w.AnswerAddresses, p.DNSAddresses)) {
 			return errors.New("wire A answers disagree with resolver lookup")

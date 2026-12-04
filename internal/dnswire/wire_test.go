@@ -2,6 +2,7 @@ package dnswire
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
 	"testing"
 )
@@ -15,8 +16,7 @@ func question(name string) []byte {
 		out = append(out, byte(len(label)))
 		out = append(out, []byte(label)...)
 	}
-	out = append(out, 0, 0, 1, 0, 1)
-	return out
+	return append(out, 0, 0, 1, 0, 1)
 }
 
 func splitLabels(name string) []string {
@@ -82,7 +82,6 @@ func TestParseResponseRejectsWrongOrAmbiguousPacket(t *testing.T) {
 	}
 }
 
-
 func TestParseResponseRejectsARecordForDifferentOwner(t *testing.T) {
 	packet := question("checkout.golden-demo.test")
 	binary.BigEndian.PutUint16(packet[0:2], 0x1234)
@@ -91,5 +90,93 @@ func TestParseResponseRejectsARecordForDifferentOwner(t *testing.T) {
 	packet = append(packet, 5, 'o', 't', 'h', 'e', 'r', 0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 10, 96, 0, 88)
 	if _, err := ParseResponse(packet, 0x1234, "checkout.golden-demo.test"); err == nil {
 		t.Fatal("accepted an A record owned by a different DNS name")
+	}
+}
+
+func encodeTestName(name string) []byte {
+	var out []byte
+	for _, label := range splitLabels(name) {
+		out = append(out, byte(len(label)))
+		out = append(out, []byte(label)...)
+	}
+	return append(out, 0)
+}
+
+func appendTestRR(packet, owner []byte, typ, class uint16, data []byte) []byte {
+	packet = append(packet, owner...)
+	header := make([]byte, 10)
+	binary.BigEndian.PutUint16(header[0:2], typ)
+	binary.BigEndian.PutUint16(header[2:4], class)
+	binary.BigEndian.PutUint32(header[4:8], 5)
+	binary.BigEndian.PutUint16(header[8:10], uint16(len(data)))
+	packet = append(packet, header...)
+	return append(packet, data...)
+}
+
+func cnameResponse(id uint16, name, target string, includeA bool) []byte {
+	packet := question(name)
+	binary.BigEndian.PutUint16(packet[0:2], id)
+	binary.BigEndian.PutUint16(packet[2:4], 0x8180)
+	answerCount := uint16(1)
+	if includeA { answerCount = 2 }
+	binary.BigEndian.PutUint16(packet[6:8], answerCount)
+	packet = appendTestRR(packet, []byte{0xc0, 0x0c}, 5, 1, encodeTestName(target))
+	if includeA {
+		packet = appendTestRR(packet, encodeTestName(target), 1, 1, []byte{10, 96, 0, 88})
+	}
+	return packet
+}
+
+func TestParseResponsePreservesCNAMEOnlyAndCNAMEToAChain(t *testing.T) {
+	const name = "checkout.golden-demo.test"
+	const target = "checkout-origin.golden-demo.test"
+	for _, tc := range []struct {
+		name string
+		includeA bool
+		wantAnswers int
+	}{
+		{name: "cname-only", includeA: false, wantAnswers: 0},
+		{name: "cname-to-a", includeA: true, wantAnswers: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseResponse(cnameResponse(0x1234, name, target, tc.includeA), 0x1234, name)
+			if err != nil { t.Fatal(err) }
+			wantCount := 1
+			if tc.includeA { wantCount = 2 }
+			if got.AnswerCount != wantCount || len(got.AnswerRecords) != got.AnswerCount {
+				t.Fatalf("Answer-section metadata lost: %+v", got)
+			}
+			if len(got.CNAMEChain) != 1 || got.CNAMEChain[0] != target {
+				t.Fatalf("CNAME chain not preserved: %+v", got.CNAMEChain)
+			}
+			if len(got.Answers) != tc.wantAnswers {
+				t.Fatalf("unexpected terminal A answers: %+v", got.Answers)
+			}
+			if got.AnswerRecords[0].Type != 5 || got.AnswerRecords[0].Target != target {
+				t.Fatalf("CNAME RR metadata not preserved: %+v", got.AnswerRecords[0])
+			}
+		})
+	}
+}
+
+func TestParseResponseRejectsCNAMECyclesAndErrorRCODEWithAAnswer(t *testing.T) {
+	const name = "checkout.golden-demo.test"
+	const target = "checkout-origin.golden-demo.test"
+	cycle := question(name)
+	binary.BigEndian.PutUint16(cycle[0:2], 0x1234)
+	binary.BigEndian.PutUint16(cycle[2:4], 0x8180)
+	binary.BigEndian.PutUint16(cycle[6:8], 2)
+	cycle = appendTestRR(cycle, []byte{0xc0, 0x0c}, 5, 1, encodeTestName(target))
+	cycle = appendTestRR(cycle, encodeTestName(target), 5, 1, encodeTestName(name))
+	if _, err := ParseResponse(cycle, 0x1234, name); err == nil {
+		t.Fatal("accepted a cyclic CNAME chain")
+	}
+	for _, rcode := range []uint16{2, 3} {
+		t.Run(fmt.Sprintf("rcode-%d", rcode), func(t *testing.T) {
+			packet := response(0x1234, name, rcode, "10.96.0.88")
+			if _, err := ParseResponse(packet, 0x1234, name); err == nil {
+				t.Fatalf("accepted RCODE %d with an A answer", rcode)
+			}
+		})
 	}
 }

@@ -11,17 +11,32 @@ import (
 
 const MaxPacketBytes = 4096
 const maxRecords = 64
+const maxCNAMEHops = 16
+
+// AnswerRecord preserves every Answer-section record's owner, type and class.
+// Target is populated for IN/CNAME records; Address is populated for IN/A records.
+type AnswerRecord struct {
+	Owner   string `json:"owner"`
+	Type    uint16 `json:"type"`
+	Class   uint16 `json:"class"`
+	Target  string `json:"target,omitempty"`
+	Address string `json:"address,omitempty"`
+}
 
 type Response struct {
-	ID           uint16
-	RCode        uint8
-	QuestionName string
-	QuestionType uint16
-	Answers      []string
+	ID            uint16
+	RCode         uint8
+	QuestionName  string
+	QuestionType  uint16
+	AnswerCount   int
+	AnswerRecords []AnswerRecord
+	CNAMEChain    []string
+	Answers       []string
 }
 
 // ParseResponse validates the transaction, question and complete bounded DNS
-// packet. It reports only IN/A answers; it never infers an upstream root cause.
+// packet. It preserves Answer-section metadata and follows only an unambiguous
+// CNAME chain rooted at the pinned question; it never infers upstream causality.
 func ParseResponse(raw []byte, expectedID uint16, expectedName string) (Response, error) {
 	var out Response
 	if len(raw) < 12 || len(raw) > MaxPacketBytes {
@@ -58,6 +73,11 @@ func ParseResponse(raw []byte, expectedID uint16, expectedName string) (Response
 	if name != want || out.QuestionType != 1 || class != 1 {
 		return out, errors.New("DNS question does not match pinned A/IN query")
 	}
+
+	out.AnswerCount = an
+	out.AnswerRecords = make([]AnswerRecord, 0, an)
+	out.CNAMEChain = make([]string, 0, 4)
+	out.Answers = make([]string, 0, an)
 	for i := 0; i < an; i++ {
 		owner, next, err := decodeName(raw, offset)
 		if err != nil {
@@ -71,19 +91,32 @@ func ParseResponse(raw []byte, expectedID uint16, expectedName string) (Response
 		rrclass := binary.BigEndian.Uint16(raw[offset+2 : offset+4])
 		rdlen := int(binary.BigEndian.Uint16(raw[offset+8 : offset+10]))
 		offset += 10
-		if offset+rdlen > len(raw) {
+		rdataStart := offset
+		rdataEnd := rdataStart + rdlen
+		if rdataEnd > len(raw) {
 			return out, errors.New("truncated DNS answer data")
 		}
-		if typ == 1 && rrclass == 1 {
-			if owner != name {
-				return out, errors.New("A answer owner differs from pinned question")
+		record := AnswerRecord{Owner: owner, Type: typ, Class: rrclass}
+		if rrclass == 1 {
+			switch typ {
+			case 1: // A
+				if rdlen != 4 {
+					return out, errors.New("invalid IPv4 DNS answer length")
+				}
+				record.Address = net.IP(raw[rdataStart:rdataEnd]).String()
+			case 5: // CNAME
+				target, consumed, err := decodeName(raw, rdataStart)
+				if err != nil {
+					return out, fmt.Errorf("invalid CNAME target: %w", err)
+				}
+				if consumed != rdataEnd {
+					return out, errors.New("CNAME target length disagrees with RDATA")
+				}
+				record.Target = target
 			}
-			if rdlen != 4 {
-				return out, errors.New("invalid IPv4 DNS answer length")
-			}
-			out.Answers = append(out.Answers, net.IP(raw[offset:offset+rdlen]).String())
 		}
-		offset += rdlen
+		out.AnswerRecords = append(out.AnswerRecords, record)
+		offset = rdataEnd
 	}
 	for i := 0; i < ns+ar; i++ {
 		next, err := skipRecord(raw, offset)
@@ -94,6 +127,59 @@ func ParseResponse(raw []byte, expectedID uint16, expectedName string) (Response
 	}
 	if offset != len(raw) {
 		return out, fmt.Errorf("unexpected trailing DNS bytes: %d", len(raw)-offset)
+	}
+
+	// Build one unambiguous CNAME graph rooted at the queried name.
+	cnameTargets := make(map[string]string)
+	for _, record := range out.AnswerRecords {
+		if record.Class != 1 || record.Type != 5 {
+			continue
+		}
+		if previous, ok := cnameTargets[record.Owner]; ok && previous != record.Target {
+			return out, errors.New("conflicting CNAME targets for one owner")
+		}
+		cnameTargets[record.Owner] = record.Target
+	}
+	current := name
+	visited := map[string]bool{name: true}
+	for hops := 0; hops < maxCNAMEHops; hops++ {
+		target, ok := cnameTargets[current]
+		if !ok {
+			break
+		}
+		if visited[target] {
+			return out, errors.New("CNAME chain contains a loop")
+		}
+		visited[target] = true
+		out.CNAMEChain = append(out.CNAMEChain, target)
+		current = target
+	}
+	if _, ok := cnameTargets[current]; ok {
+		return out, errors.New("CNAME chain exceeds hop limit")
+	}
+	for _, record := range out.AnswerRecords {
+		if record.Class != 1 {
+			continue
+		}
+		switch record.Type {
+		case 1:
+			if record.Owner != current {
+				return out, errors.New("A answer owner is outside the pinned CNAME chain")
+			}
+			if _, isAlias := cnameTargets[record.Owner]; isAlias {
+				return out, errors.New("CNAME owner also carries an A answer")
+			}
+			out.Answers = append(out.Answers, record.Address)
+		case 5:
+			if !visited[record.Owner] {
+				return out, errors.New("CNAME answer owner is outside the pinned query chain")
+			}
+		}
+	}
+	// NXDOMAIN/SERVFAIL may include a CNAME explaining which canonical target
+	// failed, but cannot simultaneously return an A RR for the requested chain.
+	if out.RCode != 0 && len(out.Answers) > 0 {
+		return out, errors.New("DNS error RCODE carries a contradictory A answer")
 	}
 	return out, nil
 }

@@ -80,27 +80,68 @@ def parse_dns_response(packet, query_id, host):
     offset += 4
     if name != host.rstrip(".").lower() or qtype != 1 or qclass != 1:
         raise ValueError("DNS response question mismatch")
+
     answers = []
+    answer_records = []
+    cname_targets = {}
     for _ in range(an):
         owner, offset = decode_name(packet, offset)
         if offset + 10 > len(packet):
             raise ValueError("truncated DNS answer header")
         typ, klass, _, length = struct.unpack("!HHIH", packet[offset:offset + 10])
         offset += 10
-        if offset + length > len(packet):
+        rdata_start = offset
+        rdata_end = rdata_start + length
+        if rdata_end > len(packet):
             raise ValueError("truncated DNS answer data")
-        if typ == 1 and klass == 1:
-            if owner != name:
-                raise ValueError("A answer owner differs from pinned question")
+        record = {"owner": owner, "type": typ, "class": klass}
+        if klass == 1 and typ == 1:
             if length != 4:
                 raise ValueError("invalid IPv4 answer length")
-            answers.append(str(ipaddress.IPv4Address(packet[offset:offset + 4])))
-        offset += length
+            record["address"] = str(ipaddress.IPv4Address(packet[rdata_start:rdata_end]))
+        elif klass == 1 and typ == 5:
+            target, consumed = decode_name(packet, rdata_start)
+            if consumed != rdata_end:
+                raise ValueError("CNAME target length disagrees with RDATA")
+            record["target"] = target
+            if owner in cname_targets and cname_targets[owner] != target:
+                raise ValueError("conflicting CNAME targets for one owner")
+            cname_targets[owner] = target
+        answer_records.append(record)
+        offset = rdata_end
     for _ in range(ns + ar):
         offset = skip_record(packet, offset)
     if offset != len(packet):
         raise ValueError("unexpected trailing DNS bytes")
-    return flags & 0xF, sorted(set(answers))
+
+    current = name
+    visited = {name}
+    cname_chain = []
+    for _ in range(16):
+        if current not in cname_targets:
+            break
+        target = cname_targets[current]
+        if target in visited:
+            raise ValueError("CNAME chain contains a loop")
+        visited.add(target)
+        cname_chain.append(target)
+        current = target
+    if current in cname_targets:
+        raise ValueError("CNAME chain exceeds hop limit")
+    for record in answer_records:
+        if record["class"] != 1:
+            continue
+        if record["type"] == 1:
+            if record["owner"] != current:
+                raise ValueError("A answer owner is outside the pinned CNAME chain")
+            if record["owner"] in cname_targets:
+                raise ValueError("CNAME owner also carries an A answer")
+            answers.append(record["address"])
+        elif record["type"] == 5 and record["owner"] not in visited:
+            raise ValueError("CNAME answer owner is outside the pinned query chain")
+    if flags & 0xF != 0 and answers:
+        raise ValueError("DNS error RCODE carries a contradictory A answer")
+    return flags & 0xF, sorted(set(answers)), an, answer_records, cname_chain
 
 
 def wire_query(host, server, port=53, timeout=2):
@@ -131,9 +172,13 @@ def wire_query(host, server, port=53, timeout=2):
             response = client.recv(4096)
         result["response_sha256"] = hashlib.sha256(response).hexdigest()
         result["response_base64"] = base64.b64encode(response).decode("ascii")
-        rcode, answers = parse_dns_response(response, query_id, host)
+        rcode, answers, answer_count, answer_records, cname_chain = parse_dns_response(response, query_id, host)
         result["rcode"] = rcode
         result["answer_addresses"] = answers
+        result["answer_metadata_version"] = "dns-answer/v1"
+        result["answer_count"] = answer_count
+        result["answer_records"] = answer_records
+        result["cname_chain"] = cname_chain
     except socket.timeout as exc:
         result["transport_error_kind"] = "timeout"
         result["error"] = str(exc)[:512]
