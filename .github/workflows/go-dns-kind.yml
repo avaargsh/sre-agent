@@ -10,6 +10,7 @@ on:
       - "internal/dnswire/**"
       - "tests/test_dns_probe_wire.py"
       - "tests/test_dns_upstream_lab.py"
+      - "tests/test_dns_kind_upstream.py"
       - "cmd/sre-agent/dns_oracle.go"
       - "cmd/sre-agent/main.go"
       - "demo/go-dns/**"
@@ -20,6 +21,7 @@ on:
       - "internal/dnswire/**"
       - "tests/test_dns_probe_wire.py"
       - "tests/test_dns_upstream_lab.py"
+      - "tests/test_dns_kind_upstream.py"
       - "cmd/sre-agent/dns_oracle.go"
       - "cmd/sre-agent/main.go"
       - "demo/go-dns/**"
@@ -120,3 +122,74 @@ jobs:
         with:
           name: go-dns-kind-proof
           path: /tmp/go-dns-proof/
+
+
+  dedicated-coredns-upstream-kind:
+    outputs:
+      receipt_sha256: ${{ steps.pin.outputs.receipt_sha256 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Kind evidence contract and real node socket regressions
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          python -m unittest discover -s tests -p test_dns_kind_upstream.py -v
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: golden-dns-upstream
+      - name: Capture same-Pod DNS recovery via dedicated CoreDNS
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/kind-upstream-dns-proof"
+          python demo/go-dns/run_kind_upstream.py --out "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json"
+          python demo/go-dns/kind_upstream_witness.py --proof "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json" > "$RUNNER_TEMP/kind-upstream-dns-proof/receipt.json"
+      - name: Pin completed producer receipt
+        id: pin
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/kind-upstream-dns-proof/receipt.json"
+          test -f "$receipt" && test ! -L "$receipt"
+          pin=$(sha256sum "$receipt" | cut -d ' ' -f1)
+          [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          printf 'receipt_sha256=%s\n' "$pin" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kind-upstream-dns-${{ github.sha }}
+          path: ${{ runner.temp }}/kind-upstream-dns-proof/
+          if-no-files-found: error
+
+  dedicated-coredns-upstream-replay:
+    needs: dedicated-coredns-upstream-kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: kind-upstream-dns-${{ github.sha }}
+          path: ${{ runner.temp }}/kind-upstream-dns-proof/
+      - name: Independently review frozen Kubernetes and wire witnesses
+        env:
+          RECEIPT_PIN: ${{ needs.dedicated-coredns-upstream-kind.outputs.receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          receipt="$RUNNER_TEMP/kind-upstream-dns-proof/receipt.json"
+          test -f "$receipt" && test ! -L "$receipt"
+          [[ "$RECEIPT_PIN" =~ ^[0-9a-f]{64}$ ]]
+          test "$(sha256sum "$receipt" | cut -d ' ' -f1)" = "$RECEIPT_PIN"
+          python demo/go-dns/kind_upstream_witness.py --proof "$RUNNER_TEMP/kind-upstream-dns-proof/proof.json" > "$RUNNER_TEMP/kind-upstream-dns-review.json"
+          cmp "$RUNNER_TEMP/kind-upstream-dns-review.json" "$receipt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kind-upstream-dns-review-${{ github.sha }}
+          path: ${{ runner.temp }}/kind-upstream-dns-review.json
+          if-no-files-found: error

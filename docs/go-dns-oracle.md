@@ -80,6 +80,61 @@ CoreDNS, the OS resolver, Kubernetes, or a live Pod. The witnesses are captured
 within the same local lab process (separate observation points, not independent
 trust domains). It does not establish source authenticity, production causality,
 execution authority, or live Kind recovery. The upstream-DNS fault catalog
-entry remains synthetic until the dedicated CoreDNS/Kind experiment is
-implemented and independently accepted. Do not change cluster-wide DNS or
+entry remains synthetic until the dedicated CoreDNS/Kind experiment below
+is executed and independently accepted. Do not change cluster-wide DNS or
 promote training or production claims from this component receipt.
+
+
+## Dedicated CoreDNS/Kind upstream experiment (execution gate still open)
+
+The implementation now provides an additional, separately gated experiment:
+
+```bash
+kind create cluster --name golden-dns-upstream
+proof_dir="$(mktemp -d)"
+python demo/go-dns/run_kind_upstream.py --out "$proof_dir/proof.json"
+python demo/go-dns/kind_upstream_witness.py --proof "$proof_dir/proof.json" > "$proof_dir/receipt.json"
+kind delete cluster --name golden-dns-upstream
+```
+
+Only run in a dedicated disposable Kind cluster. The test-admin runner obtains
+its own temporary kubeconfig from **that named Kind cluster**, never from the
+current kubectl context, and exclusively creates the `sre-upstream-dns`
+namespace. It refuses an existing namespace. The four test-owned Pods
+(client, dedicated CoreDNS, UDP upstream and HTTP backend) mount no
+ServiceAccount token, run as non-root without Linux capabilities, and use
+immutable script/Corefile ConfigMaps. There is no modification of
+`kube-system`, cluster-wide DNS, the default resolver, or any production
+resource. The isolated CoreDNS image is version-pinned (not digest-pinned)
+and forwards only to the fixed upstream Pod IP; caching is not configured.
+
+The admin switches the upstream's atomically replaced phase file
+before → during → after. The same long-lived client **Pod** runs one explicit
+A/IN UDP query per phase to the same CoreDNS Pod, then direct ClusterIP
+HTTP and, if resolved, HTTP with the original Host header to the returned A
+address. Each phase executes a new Python process inside the same Pod;
+this is not an OS resolver or application DNS-cache experiment. The expected
+RCODE is 0/3/0, direct HTTP is 200/200/200, DNS-dependent HTTP is 200/0/200
+(0 means not attempted). A healthy backend must remain reachable throughout.
+
+The frozen proof contains Pod status/spec snapshots before and after every
+phase, the HTTP Service, dedicated Corefile/config version, exact script
+ConfigMap contents, original DNS and HTTP server JSON-lines logs, and the
+client's raw DNS response and projection. The independent replay validates
+the unchanged Pod UIDs/IPs/container IDs/image IDs/start times and zero
+restarts, Service UID/IP, mounted scripts, upstream peer address (CoreDNS
+Pod), both DNS transactions and complete answer projections, and backend
+HTTP witness (client Pod IP, phase, Host, path, status and body). An extra
+or missing query, wrong peer, replaced Pod, changed Corefile, failed
+direct-IP request, or missing recovery fails closed. The workflow uploads
+the producer proof and pinned receipt; a separate job checks the receipt
+hash and independently replays the frozen proof at the exact workflow SHA.
+
+`MATCHED_KIND_UPSTREAM_DNS_EVIDENCE` is a **contract match**, not source
+attestation: a synthetic fixture can satisfy the contract, so the
+receipt explicitly keeps `live_kind_verified=false`,
+`source_authenticated=false`, `production_causality_verified=false` and
+`execution_authorized=false`. A trusted live workflow run and independent
+acceptance of its artifacts are required before any catalog promotion.
+Local unit tests use labeled synthetic Kubernetes snapshots and real
+loopback sockets for the node implementation; neither is a live Kind run.
