@@ -213,6 +213,21 @@ func validPod(raw []byte,name,host,ip string,broken bool)error{
  if env["SERVICE_IP"]!=ip||env["SERVICE_HOST"]!=host{return errors.New("probe Pod target disagrees with actual Service")}
  return nil
 }
+// isIsolatedClientResolverFailure preserves the historical generic v1
+// classification while accepting the explicit transport outcomes produced by
+// the current loopback-resolver lab. Protocol RCODEs belong to the upstream
+// experiment and must not be accepted as proof of this injected local fault.
+func isIsolatedClientResolverFailure(classification string) bool {
+ switch classification {
+ case "DNS_FAILURE_WITH_IP_REACHABLE", // historical v1 replay
+  "DNS_TIMEOUT_WITH_IP_REACHABLE",
+  "DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE":
+  return true
+ default:
+  return false
+ }
+}
+
 // Evaluate replays both frozen test-admin pod specs and their original logs,
 // then compares two separately generated read-only observations. A fabricated
 // pair of administrator and observer artifacts remains outside this trust model.
@@ -255,7 +270,7 @@ func Evaluate(e Episode,healthy,broken Observation)(Result,error){
   !strings.Contains(badProbe.Resolver,"nameserver 127.0.0.1"){
   return Result{},errors.New("in-pod /etc/resolv.conf contradicts admin DNS injection")
  }
- if h.Classification!="HEALTHY_NAME_AND_IP"||b.Classification!="DNS_FAILURE_WITH_IP_REACHABLE"{
+ if h.Classification!="HEALTHY_NAME_AND_IP"||!isIsolatedClientResolverFailure(b.Classification){
   return Result{},errors.New("not enough independent evidence to classify an isolated DNS fault")
  }
  return Result{SchemaVersion:"sre.dns-evaluation/v1",EpisodeID:e.EpisodeID,

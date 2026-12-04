@@ -144,7 +144,10 @@ g=json.loads((d/'healthy-observation.json').read_text())
 b=json.loads((d/'broken-observation.json').read_text())
 r=json.loads((d/'evaluation.json').read_text())
 assert g['classification']=='HEALTHY_NAME_AND_IP',g
-assert b['classification']=='DNS_FAILURE_WITH_IP_REACHABLE',b
+assert b['classification'] in {
+    'DNS_TIMEOUT_WITH_IP_REACHABLE',
+    'DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE',
+},b
 assert r['verdict']=='MATCHED_ISOLATED_DNS_FAULT',r
 assert r['production_causality_verified'] is False,r
 for label in ('service','healthy_pod','broken_pod','healthy_probe','broken_probe'):
