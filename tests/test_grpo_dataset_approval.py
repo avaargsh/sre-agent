@@ -302,9 +302,32 @@ def test_missing_approval_or_symlink_inputs_fail_closed(tmp_path):
     with pytest.raises((OSError, ValueError)):
         verify(bundle)
 
-    bundle = make_admission(tmp_path / "second")
+    second = tmp_path / "second"
+    second.mkdir()
+    bundle = make_admission(second)
     alias = tmp_path / "approval-link.json"
     alias.symlink_to(bundle["approval_file"])
     bundle["approval_file"] = alias
     with pytest.raises(ValueError, match="regular|symlink"):
         verify(bundle)
+
+
+def test_unsigned_payload_builder_binds_exact_release_and_train_hashes(tmp_path):
+    from agentic_aiops.grpo_dataset_approval import (
+        build_release_approval_payload,
+        canonical_approval_payload,
+    )
+
+    bundle = make_admission(tmp_path)
+    payload = build_release_approval_payload(
+        bundle["release_file"],
+        expected_release_receipt_sha256=bundle["release_sha"],
+        approval_id="release-approval-002",
+        key_id="dataset-release-key-2026",
+        approver_id="independent-data-owner",
+    )
+    assert payload["release_receipt_sha256"] == bundle["release_sha"]
+    assert payload["train_dataset_sha256"] == bundle["release"]["datasets"]["train"]["dataset_sha256"]
+    assert payload["train_manifest_sha256"] == bundle["release"]["datasets"]["train"]["provenance_manifest_sha256"]
+    assert payload["train_receipt_ledger_sha256"] == bundle["release"]["datasets"]["train"]["receipt_ledger_sha256"]
+    assert canonical_approval_payload(payload) == _canonical(payload)
