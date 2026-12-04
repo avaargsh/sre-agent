@@ -55,3 +55,34 @@ func TestDNSWireRejectsResponseHashAndResolverMismatch(t *testing.T){
 		})
 	}
 }
+
+
+func TestDNSWireTransportTimeoutRemainsDistinctFromNXDOMAIN(t *testing.T) {
+	p := Probe{
+		SchemaVersion: "sre.dns-probe/v1",
+		Host: "checkout-api.golden-demo.svc.cluster.local",
+		ServiceIP: "10.96.0.88",
+		Resolver: "nameserver 10.96.0.10\n",
+		DNSOK: false,
+		DNSError: "connection refused",
+		NameHTTPStatus: 0,
+		DirectHTTPStatus: 200,
+		DNSWire: &DNSWireObservation{
+			SchemaVersion: "sre.dns-wire/v1",
+			Server: "10.96.0.10",
+			QueryID: 7,
+			QueryName: "checkout-api.golden-demo.svc.cluster.local",
+			QueryType: "A",
+			RCode: -1,
+			AnswerAddresses: []string{},
+			Error: "connection refused",
+		},
+	}
+	raw, err := json.Marshal(p)
+	if err != nil { t.Fatal(err) }
+	got, err := Diagnose(raw)
+	if err != nil { t.Fatal(err) }
+	if got.Classification != "DNS_FAILURE_WITH_IP_REACHABLE" {
+		t.Fatalf("transport failure must not be labelled NXDOMAIN: %+v", got)
+	}
+}

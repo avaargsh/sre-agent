@@ -118,11 +118,13 @@ def wire_query(host, server, port=53, timeout=2):
         "error": "",
     }
     try:
-        ipaddress.ip_address(server)
+        parsed_server = ipaddress.ip_address(server)
+        family = socket.AF_INET6 if parsed_server.version == 6 else socket.AF_INET
+        target = (server, port, 0, 0) if family == socket.AF_INET6 else (server, port)
         query = encode_dns_query(host, query_id)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        with socket.socket(family, socket.SOCK_DGRAM) as client:
             client.settimeout(timeout)
-            client.sendto(query, (server, port))
+            client.sendto(query, target)
             response, _ = client.recvfrom(4096)
         result["response_sha256"] = hashlib.sha256(response).hexdigest()
         result["response_base64"] = base64.b64encode(response).decode("ascii")

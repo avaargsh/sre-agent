@@ -101,7 +101,7 @@ def test_wire_parser_rejects_unrelated_a_record_owner():
     struct.pack_into("!H", packet, 4, 1)
     struct.pack_into("!H", packet, 6, 1)
     packet.extend(query[12:offset + 4])
-    packet.extend(b"\x05other\xc0\x00\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04")
+    packet.extend(b"\x05other\x00\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04")
     packet.extend(socket.inet_aton("10.96.0.88"))
     try:
         PROBE.parse_dns_response(bytes(packet), 19, "checkout-api.golden-demo.svc.cluster.local")
