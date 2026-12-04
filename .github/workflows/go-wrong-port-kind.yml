@@ -1,0 +1,79 @@
+name: go-wrong-port-kind
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'demo/go-endpoint/**'
+      - 'demo/go-observe/sre-agent-event-rbac.yaml'
+      - 'tests/test_wrong_port*.py'
+      - 'internal/**'
+      - 'cmd/sre-agent/**'
+      - 'go.mod'
+      - '.github/workflows/go-wrong-port-kind.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  wrong-port:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Native synthetic regression before live lab
+        run: |
+          bash -n demo/go-endpoint/wrong-port-kind.sh
+          python -m pip install pytest
+          go build -o "$RUNNER_TEMP/wrong-port-native" ./cmd/sre-agent
+          SRE_WRONG_PORT_TEST_NATIVE="$RUNNER_TEMP/wrong-port-native" python -m pytest -q tests/test_wrong_port*.py
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: sre-wrong-port
+      - name: Controlled wrong-port rollout and independent recovery evidence
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          PROOF_DIR: ${{ runner.temp }}/wrong-port-proof
+        run: bash demo/go-endpoint/wrong-port-kind.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sre-wrong-port-${{ github.sha }}
+          path: ${{ runner.temp }}/wrong-port-proof/
+          if-no-files-found: error
+          retention-days: 14
+  artifact-roundtrip:
+    needs: wrong-port
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          name: sre-wrong-port-${{ github.sha }}
+          path: ${{ runner.temp }}/wrong-port-proof
+      - name: Replay exact downloaded phase evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          test -f "$RUNNER_TEMP/wrong-port-proof/receipt.json"
+          go build -o "$RUNNER_TEMP/wrong-port-native" ./cmd/sre-agent
+          python3 demo/go-endpoint/wrong_port_lab.py review --directory "$RUNNER_TEMP/wrong-port-proof" --native "$RUNNER_TEMP/wrong-port-native" > "$RUNNER_TEMP/wrong-port-review.json"
+          cmp "$RUNNER_TEMP/wrong-port-proof/receipt.json" "$RUNNER_TEMP/wrong-port-review.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-wrong-port-review-${{ github.sha }}
+          path: ${{ runner.temp }}/wrong-port-review.json
+          if-no-files-found: error
