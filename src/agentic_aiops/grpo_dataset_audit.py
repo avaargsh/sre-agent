@@ -32,6 +32,15 @@ def _evidence_fingerprint(episode: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _observation_fingerprint(observation: Any) -> str:
+    payload = json.dumps(
+        (observation.tool, _normalise(observation.text)),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _read_dataset(
     path: str | Path, *, name: str, expected_sha256: str
 ) -> tuple[str, tuple[Any, ...]]:
@@ -154,4 +163,123 @@ def audit_dataset_separation(
         "training_admission_authorized": False,
         "production_eligible": False,
         "source_classification": "UNVERIFIED_DATASET_SEPARATION_AUDIT",
+    }
+
+
+def audit_dataset_splits(
+    train_dataset: str | Path,
+    validation_dataset: str | Path,
+    test_dataset: str | Path,
+    *,
+    expected_train_sha256: str,
+    expected_validation_sha256: str,
+    expected_test_sha256: str,
+) -> dict[str, Any]:
+    """Audit all three immutable split files pairwise.
+
+    In addition to Episode IDs and fault families, this checks both complete
+    observation-set reuse and any individual observation reused across splits.
+    Matching is exact after case-folding and whitespace normalization; semantic
+    paraphrase detection is deliberately not claimed.
+    """
+    inputs = {
+        "train": (Path(train_dataset), expected_train_sha256),
+        "validation": (Path(validation_dataset), expected_validation_sha256),
+        "test": (Path(test_dataset), expected_test_sha256),
+    }
+    resolved = [path.resolve(strict=True) for path, _ in inputs.values()]
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("train, validation and test dataset paths must be distinct")
+
+    loaded: dict[str, tuple[str, tuple[Any, ...]]] = {}
+    for split, (path, expected_sha) in inputs.items():
+        digest, episodes = _read_dataset(
+            path, name=f"{split}_dataset", expected_sha256=expected_sha
+        )
+        if not episodes:
+            raise ValueError(f"{split} dataset must be non-empty")
+        if any(episode.split != split for episode in episodes):
+            raise ValueError(f"{split} dataset may contain only {split} Episodes")
+        loaded[split] = (digest, episodes)
+
+    pairwise: dict[str, dict[str, int]] = {}
+    pairs = (
+        ("train", "validation"),
+        ("train", "test"),
+        ("validation", "test"),
+    )
+    for left_name, right_name in pairs:
+        left = loaded[left_name][1]
+        right = loaded[right_name][1]
+        left_ids = {episode.episode_id for episode in left}
+        right_ids = {episode.episode_id for episode in right}
+        id_overlap = left_ids & right_ids
+        if id_overlap:
+            raise ValueError(
+                f"episode_id leakage between {left_name} and {right_name}: "
+                f"{len(id_overlap)} collision(s)"
+            )
+
+        left_families = {episode.fault_family for episode in left}
+        right_families = {episode.fault_family for episode in right}
+        family_overlap = left_families & right_families
+        if family_overlap:
+            raise ValueError(
+                f"fault_family leakage between {left_name} and {right_name}: "
+                f"{len(family_overlap)} collision(s)"
+            )
+
+        left_observations = {
+            _observation_fingerprint(observation)
+            for episode in left for observation in episode.observations
+        }
+        right_observations = {
+            _observation_fingerprint(observation)
+            for episode in right for observation in episode.observations
+        }
+        evidence_overlap = left_observations & right_observations
+        if evidence_overlap:
+            raise ValueError(
+                f"evidence-content leakage between {left_name} and {right_name}: "
+                f"{len(evidence_overlap)} collision(s)"
+            )
+
+        left_sets = {_evidence_fingerprint(episode) for episode in left}
+        right_sets = {_evidence_fingerprint(episode) for episode in right}
+        evidence_set_overlap = left_sets & right_sets
+        if evidence_set_overlap:
+            raise ValueError(
+                f"evidence-set leakage between {left_name} and {right_name}: "
+                f"{len(evidence_set_overlap)} collision(s)"
+            )
+
+        pairwise[f"{left_name}__{right_name}"] = {
+            "episode_id_overlap": 0,
+            "fault_family_overlap": 0,
+            "evidence_content_overlap": 0,
+            "evidence_set_overlap": 0,
+        }
+
+    return {
+        "schema_version": "sre.grpo.dataset-three-way-separation/v1",
+        "status": "THREE_WAY_STRUCTURALLY_SEPARATED",
+        "dataset_sha256": {
+            split: loaded[split][0] for split in ("train", "validation", "test")
+        },
+        "episodes_by_split": {
+            split: len(loaded[split][1]) for split in ("train", "validation", "test")
+        },
+        "fault_families_by_split": {
+            split: len({episode.fault_family for episode in loaded[split][1]})
+            for split in ("train", "validation", "test")
+        },
+        "pairwise": pairwise,
+        "evidence_matching": "exact_casefold_whitespace_normalized_per_observation_and_set",
+        "semantic_near_duplicate_detection": False,
+        "independent_issuer_verified": False,
+        "real_fault_verified": False,
+        "model_runtime_verified": False,
+        "training_admission_authorized": False,
+        "production_eligible": False,
+        "source_classification": "UNVERIFIED_THREE_WAY_DATASET_SEPARATION_AUDIT",
     }
