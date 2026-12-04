@@ -23,7 +23,7 @@ func wireSnapshot(name string,rcode uint16)*DNSWireObservation{
 	id:=0x1234
 	raw:=dnsAnswerPacket(uint16(id),name,rcode)
 	hash:=sha256.Sum256(raw)
-	return &DNSWireObservation{SchemaVersion:"sre.dns-wire/v1",Server:"10.96.0.10",QueryID:id,
+	return &DNSWireObservation{SchemaVersion:"sre.dns-wire/v1",Server:"10.96.0.10",ServerPort:53,QueryID:id,
 		QueryName:name,QueryType:"A",RCode:int(rcode),AnswerAddresses:[]string{},
 		ResponseSHA256:hex.EncodeToString(hash[:]),ResponseBase64:base64.StdEncoding.EncodeToString(raw)}
 }
@@ -39,6 +39,7 @@ func TestDNSWireNXDOMAINIsNotMislabelledAsResolverTimeout(t *testing.T){
 func TestDNSWireRejectsResponseHashAndResolverMismatch(t *testing.T){
 	for name,edit:=range map[string]func(*Probe){
 		"wrong-server":func(p *Probe){p.DNSWire.Server="10.96.0.11"},
+		"wrong-server-port":func(p *Probe){p.DNSWire.ServerPort=5353},
 		"wrong-response-hash":func(p *Probe){p.DNSWire.ResponseSHA256="0"+p.DNSWire.ResponseSHA256[1:]},
 		"wrong-rcode":func(p *Probe){p.DNSWire.RCode=2},
 		"wrong-answer":func(p *Probe){p.DNSWire.AnswerAddresses=[]string{"203.0.113.9"}},
@@ -70,6 +71,7 @@ func TestDNSWireTransportTimeoutRemainsDistinctFromNXDOMAIN(t *testing.T) {
 		DNSWire: &DNSWireObservation{
 			SchemaVersion: "sre.dns-wire/v1",
 			Server: "10.96.0.10",
+			ServerPort: 53,
 			QueryID: 7,
 			QueryName: "checkout-api.golden-demo.svc.cluster.local",
 			QueryType: "A",

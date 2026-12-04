@@ -108,6 +108,7 @@ def wire_query(host, server, port=53, timeout=2):
     result = {
         "schema_version": "sre.dns-wire/v1",
         "server": server,
+        "server_port": port,
         "query_id": query_id,
         "query_name": host,
         "query_type": "A",
@@ -124,8 +125,9 @@ def wire_query(host, server, port=53, timeout=2):
         query = encode_dns_query(host, query_id)
         with socket.socket(family, socket.SOCK_DGRAM) as client:
             client.settimeout(timeout)
-            client.sendto(query, target)
-            response, _ = client.recvfrom(4096)
+            client.connect(target)
+            client.send(query)
+            response = client.recv(4096)
         result["response_sha256"] = hashlib.sha256(response).hexdigest()
         result["response_base64"] = base64.b64encode(response).decode("ascii")
         rcode, answers = parse_dns_response(response, query_id, host)

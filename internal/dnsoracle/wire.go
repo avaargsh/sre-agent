@@ -17,6 +17,7 @@ import (
 type DNSWireObservation struct {
 	SchemaVersion   string "json:\"schema_version\""
 	Server          string "json:\"server\""
+	ServerPort      int    "json:\"server_port\""
 	QueryID         int    "json:\"query_id\""
 	QueryName       string "json:\"query_name\""
 	QueryType       string "json:\"query_type\""
@@ -44,7 +45,7 @@ func validateDNSWire(p Probe) error {
 		return nil // Historical v1 probe records remain replayable.
 	}
 	if w.SchemaVersion != "sre.dns-wire/v1" || net.ParseIP(w.Server) == nil ||
-		w.Server != firstNameserver(p.Resolver) || w.QueryID < 0 || w.QueryID > 65535 ||
+		w.Server != firstNameserver(p.Resolver) || w.ServerPort != 53 || w.QueryID < 0 || w.QueryID > 65535 ||
 		w.QueryName != p.Host || w.QueryType != "A" || len(w.Error) > 512 ||
 		len(w.AnswerAddresses) > 32 {
 		return errors.New("invalid or unbound DNS wire observation")

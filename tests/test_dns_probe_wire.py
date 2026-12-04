@@ -49,6 +49,7 @@ def test_wire_query_preserves_and_verifies_a_answer():
     port, thread = serve_once(lambda query: response(query))
     got = PROBE.wire_query("checkout-api.golden-demo.svc.cluster.local", "127.0.0.1", port, 1)
     thread.join(2)
+    assert got["server_port"] == port
     assert got["rcode"] == 0
     assert got["answer_addresses"] == ["10.96.0.88"]
     assert len(got["response_sha256"]) == 64
@@ -109,3 +110,27 @@ def test_wire_parser_rejects_unrelated_a_record_owner():
         assert "owner differs" in str(exc)
     else:
         raise AssertionError("accepted unrelated A answer owner")
+
+
+def test_wire_query_rejects_response_from_unconfigured_udp_source():
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+
+    def worker():
+        query, peer = server.recvfrom(4096)
+        rogue = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            rogue.bind(("127.0.0.1", 0))
+            rogue.sendto(response(query), peer)
+        finally:
+            rogue.close()
+            server.close()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    got = PROBE.wire_query("checkout-api.golden-demo.svc.cluster.local", "127.0.0.1", port, 0.1)
+    thread.join(2)
+    assert got["rcode"] == -1
+    assert got["response_base64"] == ""
+    assert got["error"]
