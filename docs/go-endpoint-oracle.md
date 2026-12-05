@@ -499,3 +499,47 @@ credentials, a real kubelet or a traffic probe. This is controller convergence
 on operator-authored Pod status only; it does not replace the dedicated Kind
 workload gate or establish source authentication, workload recovery, root
 cause, training admission or execution authority.
+
+
+### Recheck a transferred controller proof independently
+
+The proof producer publishes the SHA-256 of the 29-member proof manifest
+separately as a job output, not as a pin derived by the recipient from
+untrusted transferred bytes. The download acceptance job installs the pinned
+readonly preview for the exact CI commit/tree into a fresh location and
+executes the following offline verifier against the separately downloaded proof.
+
+For manual review, obtain the full commit, tree and manifest SHA-256 through
+an independently trusted channel. Use trusted reviewer CLIs from an
+independently verified installation of that same source revision; do not
+execute programs supplied inside the evidence.
+
+```bash
+python demo/go-endpoint/verify_controller_proof.py \
+  --proof /private/transferred/endpointslice-controller \
+  --manifest-sha256 "$EXPECTED_MANIFEST_SHA256" \
+  --expected-sha "$EXPECTED_GIT_COMMIT" \
+  --expected-tree "$EXPECTED_GIT_TREE" \
+  --native-cli /verified/preview/bin/sre-agent \
+  --rca-cli /verified/preview/.venv/bin/agentic-aiops
+```
+
+The verifier admits only the fixed inventory, checks the independently pinned
+manifest and each member, and copies the exact read bytes into a private
+staging directory. It compares Service and EndpointSlice administrator bytes
+to the native capture, checks the same fixture Pod and Node identities,
+readiness and chronological phases, and checks the synthetic GPU reference
+identity and window against the administrator evidence. It recomputes the
+native replay, baseline RCA and joint RCA for each phase and requires
+byte-for-byte matching outputs. The independently installed native binary
+can have a different build digest from the producer; the receipt reports
+both identities. The supplied reviewer CLIs and their installed source
+identity are in the caller's trust boundary (the CI installer checks the
+preview's independent archive/commit/tree pins).
+
+Success is **STRUCTURALLY_LINKED**; disagreement is exit 3 with no partial
+receipt. The result does not authenticate the controller, prove actual GPU
+assignment or kubelet observation, verify a real workload/production recovery,
+grant capacity or execution authority, or attest hosted CI. The synthetic
+GPU fixture remains synthetic even when the original EndpointSlice bytes were
+produced by a real disposable control plane.

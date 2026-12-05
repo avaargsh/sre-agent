@@ -19,6 +19,7 @@ jobs:
     outputs:
       preview_sha256: ${{ steps.preview.outputs.archive_sha256 }}
       preview_receipt_sha256: ${{ steps.preview.outputs.receipt_sha256 }}
+      controller_manifest_sha256: ${{ steps.controller.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
@@ -211,6 +212,7 @@ jobs:
             > "$RUNNER_TEMP/sre-exact-go/event-supplement-review.json"
           cmp "$RUNNER_TEMP/sre-exact-go/event-supplement-review.json" "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/supplement.json"
       - name: Real EndpointSlice controller reconciliation (operator-authored Pod status)
+        id: controller
         shell: bash
         run: |
           set -euo pipefail
@@ -222,8 +224,9 @@ jobs:
           export SRE_ENDPOINT_CONTROLLER_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops"
           export SRE_ENDPOINT_CONTROLLER_EXPECTED_SHA="${{ github.sha }}"
           export SRE_ENDPOINT_CONTROLLER_PROOF="$RUNNER_TEMP/sre-kube-proof/endpointslice-controller"
-          python -m pytest -v tests/test_endpoint_controller_live.py
+          python -m pytest -v tests/test_controller_proof_review.py tests/test_endpoint_controller_live.py
           test -s "$SRE_ENDPOINT_CONTROLLER_PROOF/manifest.json"
+          printf 'manifest_sha256=%s\n' "$(sha256sum "$SRE_ENDPOINT_CONTROLLER_PROOF/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Upload scoped Event API fixture proof (not kubelet-generated events)
         uses: actions/upload-artifact@v4
         with:
@@ -319,6 +322,10 @@ jobs:
         with:
           name: sre-readonly-preview-${{ github.sha }}-linux-amd64
           path: "${{ runner.temp }}/downloaded-preview"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sre-control-plane-producer-proof-${{ github.sha }}
+          path: "${{ runner.temp }}/downloaded-control-plane"
       - name: Verify and install downloaded archive with upstream pins and fresh offline smoke
         shell: bash
         env:
@@ -368,6 +375,25 @@ jobs:
           assert json.dumps(replay, sort_keys=True) == json.dumps(receipt, sort_keys=True), "download smoke mismatch"
           (root / "preview-download-review.json").write_text(json.dumps(replay, indent=2) + "\n")
           PY
+      - name: Recompute downloaded controller proof using independently installed CLIs
+        shell: bash
+        env:
+          MANIFEST_PIN: ${{ needs.go-contracts.outputs.controller_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python demo/go-endpoint/verify_controller_proof.py \
+            --proof "$RUNNER_TEMP/downloaded-control-plane/endpointslice-controller" \
+            --manifest-sha256 "$MANIFEST_PIN" --expected-sha "$GITHUB_SHA" \
+            --expected-tree "$(git rev-parse HEAD^{tree})" \
+            --native-cli "$RUNNER_TEMP/installed-preview/bin/sre-agent" \
+            --rca-cli "$RUNNER_TEMP/installed-preview/.venv/bin/agentic-aiops" \
+            > "$RUNNER_TEMP/controller-download-review.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-controller-download-review-${{ github.sha }}
+          path: "${{ runner.temp }}/controller-download-review.json"
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: sre-readonly-preview-download-review-${{ github.sha }}
