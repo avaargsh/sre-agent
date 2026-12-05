@@ -64,6 +64,17 @@ def main() -> None:
     replay.add_argument("--topology-snapshot", help="separate unverified Service inventory")
     replay.add_argument("--format", choices=("json", "markdown"), default="markdown")
 
+    gpu = subparsers.add_parser(
+        "render-ccp-gpu-capture", help="summarize a pinned unsigned CCP GPU archive (read-only)"
+    )
+    gpu.add_argument("path")
+    gpu.add_argument("--sha256", required=True, help="independent archive SHA-256")
+    gpu.add_argument("--producer-sha", required=True, help="expected reported CCP build revision")
+    gpu.add_argument("--node", required=True)
+    gpu.add_argument("--node-uid", required=True)
+    gpu.add_argument("--namespace", required=True)
+    gpu.add_argument("--as-of", required=True, help="independent evaluation clock in UTC RFC3339")
+
     demo = subparsers.add_parser("demo-endpoint", help="run a synthetic offline Endpoint RCA example")
     demo.add_argument("--case", choices=("scale-zero", "readiness"), default="scale-zero")
 
@@ -90,6 +101,20 @@ def main() -> None:
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.TimeoutExpired):
             replay.error("UNKNOWN: Endpoint replay or report rejected; no RCA emitted")
         print(output, end="")
+        return
+
+    if args.command == "render-ccp-gpu-capture":
+        from .ccp_gpu_capture import summarize_ccp_gpu_capture
+
+        try:
+            result = summarize_ccp_gpu_capture(
+                args.path, sha256=args.sha256, producer_sha=args.producer_sha,
+                node=args.node, node_uid=args.node_uid, namespace=args.namespace, as_of=args.as_of,
+            )
+            output = json.dumps(result, indent=2, allow_nan=False)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+            gpu.error("UNKNOWN: CCP GPU archive or scope rejected; no observation emitted")
+        print(output)
         return
 
     if args.command == "render-endpoint-fixture":

@@ -21,6 +21,21 @@ them from the archive outside the checkout, and publishes the preview only
 after synthetic replay succeeds. See [offline installation and verification](docs/readonly-preview.md).
 This is not a production release or proof of a live Kubernetes failure.
 
+## CCP scoped GPU capture (offline read-only preview)
+
+The Python reporting CLI can summarize an archived `compute-control-panel --observe-node-gpu` JSON response, using the `ccp.scoped-node-gpu-observation.v1` wire shape inspected at CCP #271 commit `6aa4785b8686edde79a3b9a1e5320205703b57fe`.
+
+```bash
+agentic-aiops render-ccp-gpu-capture ./gpu-capture.json \
+  --sha256 "$INDEPENDENT_CAPTURE_SHA256" --producer-sha "$EXPECTED_CCP_SHA" \
+  --node "$EXPECTED_NODE" --node-uid "$EXPECTED_NODE_UID" \
+  --namespace "$EXPECTED_NAMESPACE" --as-of "$EVALUATION_UTC"
+```
+
+Use independently recorded source/scope pins, not values copied from an untrusted archive. The evaluation clock is explicit for reproducible historical replay; samples must be ordered, fit within 30 seconds, and be no older than five minutes at that clock. The command bounds and validates exact input bytes, checks the reported build revision, compares UUID sets and total memory across NVML/SMI, validates positive kubelet references against the reported Pod scope, and emits aggregate observations (no raw device or Pod identifiers). Null metrics mean unsupported, not measured zero. Reference counts are not physical GPU counts; an empty reference list does not establish free capacity. Failures produce UNKNOWN/no report.
+
+The producer itself is unsigned and does not attest the local physical host. The summary is not a live observation, authenticated evidence, verified RCA, capacity/reservation authority, or execution authorization. This is a reporting-only bridge; do not attach it to automatic remediation or expose host-wide native metrics to other tenants. The tests use explicitly synthetic wire fixtures, not real GPU capture or a live CCP/SRE deployment.
+
 ## Five-minute offline Endpoint RCA demo
 
 From a local repository checkout with Python 3.11 or later:
