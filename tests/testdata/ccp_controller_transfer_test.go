@@ -161,7 +161,7 @@ func TestSREControllerTransfer(t *testing.T) {
 		if err == nil || code != string(gpuobservation.FailureConflict) || !reflect.DeepEqual(got, gpuobservation.ScopedNodeGPUObservation{}) {
 			t.Fatalf("revision drift was not rejected without partial observation: %s", code)
 		}
-		t.Log("GPU_IDENTITY_CONFLICT: no partial observation")
+		t.Logf("GPU_IDENTITY_CONFLICT: no partial observation; PodResources mode=%s", mode)
 		return
 	}
 	if err != nil {

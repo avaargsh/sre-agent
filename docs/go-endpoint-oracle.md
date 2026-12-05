@@ -610,3 +610,47 @@ the same real TLS API client and scoped collector, but a normalized synthetic
 PodResources reader with the same handshake. Its proof sets
 `production_ccp_grpc_client=false` and `synthetic_in_process_reader=true`;
 it cannot pass or substitute for the strict gRPC transport gate.
+
+### Independently admit a CCP/controller transfer for the requested mode
+
+The new v2 CCP-controller fixture adds a time-stamped Node revision change
+between the two actual API read brackets in the conflict case and labels the
+mode in **all four** collector logs. The v2 proof has 43 members including
+its manifest; v1 historical transfers are not interchangeable.
+
+On a Linux host that permits Unix sockets, run the strict fixture command
+above with `SRE_CCP_PODRESOURCES_MODE=unix-grpc`. An unavailable AF_UNIX
+socket fails the test before starting the lab, with no proof produced.
+Run a fresh, separately verified installation of SRE for the reviewer.
+Obtain the SRE and CCP full commit/tree IDs and the manifest SHA-256 through
+an independently trusted channel. The reviewer executes only those external
+CLIs, not anything delivered inside the proof.
+
+```bash
+python demo/go-endpoint/verify_ccp_controller_proof.py \
+  --proof /private/transferred/ccp-controller-proof \
+  --manifest-sha256 "$EXPECTED_MANIFEST_SHA256" \
+  --expected-sre-sha "$EXPECTED_SRE_COMMIT" \
+  --expected-sre-tree "$EXPECTED_SRE_TREE" \
+  --expected-ccp-sha "$EXPECTED_CCP_COMMIT" \
+  --expected-ccp-tree "$EXPECTED_CCP_TREE" \
+  --native-cli /verified/reviewer/bin/sre-agent \
+  --rca-cli /verified/reviewer/.venv/bin/agentic-aiops
+```
+
+The reviewer checks the fixed 42-file inventory plus pinned manifest using
+bounded no-follow reads. It validates controller owner and Pod identities,
+API scope/order and UTC nanosecond windows, the Node conflict patch bracket,
+all mode declarations/logs and negative receipts. It independently runs
+9 native/Python replays and 12 wrong-pin cases against private staged bytes.
+A disagreement returns UNKNOWN, exit 3, no success receipt. The default
+requires `unix-grpc`; `--expected-mode in-process-fixture` explicitly admits
+the narrower fixture only and does not satisfy the strict gate.
+
+A result of `STRUCTURALLY_LINKED` denotes structural recheck of reported
+fixture evidence; even a strict-mode receipt has
+`grpc_transport_independently_verified=false`. It cannot authenticate the
+producer, attest transport execution from unsigned transferred bytes, prove
+a real kubelet or GPU, certify hosted CI or authorize production actions.
+An independently trusted Linux lab execution is still required for the
+strict transport gate.

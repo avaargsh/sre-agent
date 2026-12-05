@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -213,6 +214,15 @@ def test_ccp_producer_real_api_and_controller(tmp_path):
     sha, tree = (os.environ[name] for name in ENV[7:])
     mode = os.environ.get("SRE_CCP_PODRESOURCES_MODE", "unix-grpc")
     assert mode in ("unix-grpc", "in-process-fixture")
+    if mode == "unix-grpc":
+        # A strict attempt must fail (never skip or silently use the
+        # in-process reader) before starting a control plane if AF_UNIX
+        # itself is unavailable.
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM):
+                pass
+        except OSError as exc:
+            pytest.fail(f"strict Unix-gRPC environment unavailable: AF_UNIX errno={exc.errno}")
     destination = os.environ.get("SRE_CCP_CONTROLLER_PROOF")
     sre_sha, sre_tree = git(ROOT, "rev-parse", "HEAD"), git(ROOT, "rev-parse", "HEAD^{tree}")
     if destination:
@@ -313,16 +323,24 @@ def test_ccp_producer_real_api_and_controller(tmp_path):
                 # A real Node revision change inside the actual List window must
                 # fail the producer before an archive can be written.
                 conflict = private / "conflict"
-                changed, rows = run_producer(binary, conflict, lab, token, sha, node_meta["uid"], mode,
-                    lambda: lab.admin_request("PATCH", NODE_PATH, {"metadata": {"labels": {"revision-fixture": "changed"}}}, patch=True),
-                    conflict=True)
+                def change_node():
+                    started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                    changed = lab.admin_request("PATCH", NODE_PATH,
+                        {"metadata": {"labels": {"revision-fixture": "changed"}}}, patch=True)
+                    completed = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                    return changed, {"started_at": started, "completed_at": completed}
+                (changed, window), rows = run_producer(binary, conflict, lab, token, sha, node_meta["uid"], mode,
+                    change_node, conflict=True)
+                assert timestamp(rows[1]["completed_at"]) <= timestamp(window["started_at"])
+                assert timestamp(window["started_at"]) <= timestamp(window["completed_at"]) <= timestamp(rows[2]["received_at"])
+                write_json(evidence / "conflict-action.json", window)
                 assert json.loads(changed)["metadata"]["resourceVersion"] != node_meta["resourceVersion"]
                 assert not (conflict / "wire.json").exists()
                 assert b"GPU_IDENTITY_CONFLICT: no partial observation" in (conflict / "fixture.log").read_bytes()
                 (evidence / "node-after-conflict.json").write_bytes(changed)
                 (evidence / "conflict.log").write_bytes((conflict / "fixture.log").read_bytes())
                 write_json(evidence / "conflict-api-reads.json", rows)
-        manifest = {"schema_version": "sre.ccp-controller-transfer-fixture/v1",
+        manifest = {"schema_version": "sre.ccp-controller-transfer-fixture/v2",
                     "sre_sha": sre_sha, "sre_tree": sre_tree, "ccp_sha": sha, "ccp_tree": tree,
                     "go_version": go_version, "harness_sha256": file_sha256(HARNESS),
                     "ccp_test_binary_sha256": file_sha256(binary),
