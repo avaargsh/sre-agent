@@ -349,10 +349,15 @@ def score_completion(episode: SREEpisode, completion: Any) -> float:
 def make_trl_reward(
     episodes: Sequence[SREEpisode],
 ) -> Callable[..., list[float]]:
-    """Reward adapter using trusted episode ID from the dataset column."""
-    index = {ep.episode_id: ep for ep in episodes}
-    if len(index) != len(episodes):
+    """Train-only reward lookup; held-out Oracle labels are never scored here."""
+    if len({ep.episode_id for ep in episodes}) != len(episodes):
         raise ValueError("duplicate episode_id in reward lookup")
+    if any(type(ep.split) is not str or ep.split not in ("train", "validation", "test")
+           for ep in episodes):
+        raise ValueError("invalid split in reward lookup")
+    index = {ep.episode_id: ep for ep in episodes if ep.split == "train"}
+    if not index:
+        raise ValueError("reward lookup requires at least one train episode")
 
     def reward(
         completions: list[str],

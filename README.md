@@ -529,6 +529,12 @@ interpretation; older parser revisions reject these new names, so consumers
 must explicitly pin the updated parser before using expanded data. Neither
 a source hash nor a permitted tool name proves resource authenticity,
 causality, label independence or training admission.
+The shared training reward lookup accepts only Train episode IDs, including
+for the expanded vocabulary. Validation/Test remain available to the separate
+evaluation scorer; a mixed reward batch with a held-out ID is rejected before
+scoring any row. This aligns the network-only candidate with the existing
+Train-only reward fix in SRE #182; it does not import the release gate or
+authorize training.
 
 Combining multiple imported Episodes additionally requires the core
 `load_episodes` split-leakage validation. **No automatic training

@@ -225,3 +225,26 @@ def test_network_resource_extension_does_not_admit_arbitrary_tools(tmp_path, too
     item["observations"][0]["tool"] = tool
     with pytest.raises(ValueError, match="read-only"):
         load_episodes(write_jsonl(tmp_path, [item]))
+
+
+@pytest.mark.parametrize("tool", [
+    "kubernetes.get_services",
+    "kubernetes.get_endpointslices",
+    "kubernetes.get_networkpolicies",
+])
+@pytest.mark.parametrize("heldout_split", ["validation", "test"])
+def test_network_evidence_reward_admits_only_train_ids(tmp_path, tool, heldout_split):
+    train = episode(episode_id="network-train", family="train-family")
+    held = episode(episode_id="network-held", family="held-family", split=heldout_split)
+    train["alert"] = "Synthetic training alert"
+    held["alert"] = "Independent held-out fixture alert"
+    train["observations"][0].update(tool=tool, text="Training network resource snapshot")
+    held["observations"][0].update(tool=tool, text="Held-out network resource snapshot")
+    train_ep, held_ep = load_episodes(write_jsonl(tmp_path, [train, held]))
+
+    # Evaluation may score held-out episodes directly; the reward callback must not.
+    assert score_completion(held_ep, answer()) == 1.0
+    reward = make_trl_reward([train_ep, held_ep])
+    assert reward([answer()], episode_id=["network-train"]) == [1.0]
+    with pytest.raises(ValueError, match="episode_id"):
+        reward([answer(), answer()], episode_id=["network-train", "network-held"])
