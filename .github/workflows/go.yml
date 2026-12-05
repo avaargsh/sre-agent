@@ -282,7 +282,7 @@ jobs:
           raw = (Path(os.environ["RUNNER_TEMP"]) / "sre-readonly-preview/verification.json").read_bytes()
           receipt = json.loads(raw)
           assert receipt["source_commit"] == os.environ["GITHUB_SHA"]
-          assert receipt["schema_version"] == "sre.readonly-preview-smoke/v4"
+          assert receipt["schema_version"] == "sre.readonly-preview-smoke/v5"
           assert receipt["status"] == "PASS" and receipt["production_eligible"] is False
           pin = receipt["archive_sha256"]
           assert re.fullmatch(r"[0-9a-f]{64}", pin)
@@ -339,7 +339,7 @@ jobs:
           assert hashlib.sha256(raw).hexdigest() == receipt_pin
           receipt = json.loads(raw)
           assert receipt["archive"] == name and receipt["archive_sha256"] == pin
-          assert receipt["source_commit"] == sha and receipt["schema_version"] == "sre.readonly-preview-smoke/v4"
+          assert receipt["source_commit"] == sha and receipt["schema_version"] == "sre.readonly-preview-smoke/v5"
           assert receipt["status"] == "PASS" and receipt["production_eligible"] is False
           assert (root / (name + ".sha256")).read_bytes() == (pin + "  " + name + "\n").encode("ascii")
           PY
@@ -357,7 +357,7 @@ jobs:
           installation = json.loads((root / "preview-install-review.json").read_bytes())
           stored = json.loads((root / "installed-preview/installation.json").read_bytes())
           assert installation == stored and installation["status"] == "INSTALLED"
-          assert installation["archive_schema_version"] == "sre.readonly-preview/v4"
+          assert installation["archive_schema_version"] == "sre.readonly-preview/v5"
           assert all(installation[key] is False for key in ("source_authenticated", "root_cause_verified",
                      "recovery_verified", "execution_authorized", "production_eligible"))
           replay = {**{key: installation[key] for key in ("source_commit", "source_tree", "archive_sha256")},

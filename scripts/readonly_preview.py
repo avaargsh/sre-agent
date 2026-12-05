@@ -64,7 +64,9 @@ FILES_V2 = {
 ALERT_ENTRYPOINTS = (*ALERT_ENTRYPOINTS_V2, "render_alert_event_report.py")
 FILES_V3 = {**FILES_V2, "demo/go-observe/render_alert_event_report.py": 0o644}
 # v4 includes the separately scoped Event reader; historical v3 inventory is immutable.
-FILES = {**FILES_V3, "demo/go-observe/sre-agent-event-rbac.yaml": 0o644}
+FILES_V4 = {**FILES_V3, "demo/go-observe/sre-agent-event-rbac.yaml": 0o644}
+# v5 independently exercises the installed CCP aggregate and Endpoint context.
+FILES = {**FILES_V4, "scripts/verify_installed_ccp_gpu.py": 0o644}
 MAX_ARCHIVE = 24 << 20
 MAX_EXPANDED = 32 << 20
 MAX_FILE = 16 << 20
@@ -108,7 +110,9 @@ def read_regular(path, limit):
 
 def inventory(files):
     if set(files) == set(FILES):
-        return FILES, "v4"
+        return FILES, "v5"
+    if set(files) == set(FILES_V4):
+        return FILES_V4, "v4"
     if set(files) == set(FILES_V3):
         return FILES_V3, "v3"
     if set(files) == set(FILES_V2):
@@ -118,7 +122,7 @@ def inventory(files):
 
 
 def alert_entrypoints(version):
-    require(version in ("v2", "v3", "v4"), "unsupported alert smoke version")
+    require(version in ("v2", "v3", "v4", "v5"), "unsupported alert smoke version")
     return ALERT_ENTRYPOINTS_V2 if version == "v2" else ALERT_ENTRYPOINTS
 
 
@@ -315,10 +319,21 @@ def smoke_installed(root, work, venv, version, env):
     require(receipt.get("status") == "STRUCTURALLY_VALID", "native bundle smoke rejected")
     result = {"status": "PASS", "synthetic": True, "production_eligible": False,
               "checks": cases, "native_bundle_status": receipt["status"]}
-    if version in ("v2", "v3", "v4"):
+    if version in ("v2", "v3", "v4", "v5"):
         result["alert_worker_smoke"] = alert_smoke(root, work, python, native, env, version)
-    if version == "v4":
+    if version in ("v4", "v5"):
         result["event_smoke"] = event_smoke(native, work, env)
+    if version == "v5":
+        gpu = json.loads(run([python, root / "scripts/verify_installed_ccp_gpu.py", "--cli", cli],
+                             work, env=env))
+        expected_gpu = {"status": "PASS", "synthetic": True, "production_eligible": False,
+                        "reference_match": "REPORTED_POD_REFERENCE_MATCH", "matched_pods": 1,
+                        "matched_plugin_references": 1, "matched_claim_references": 1,
+                        "baseline_rca_unchanged": True, "negative_cases": 3,
+                        "missing_identity_case": "NO_REPORTED_MATCH", "source_authenticated": False,
+                        "execution_authorized": False, "physical_gpu_mapping_verified": False}
+        require(canonical(gpu) == canonical(expected_gpu), "invalid installed CCP GPU smoke receipt")
+        result["ccp_gpu_smoke"] = gpu
     return result
 
 

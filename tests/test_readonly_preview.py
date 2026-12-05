@@ -57,7 +57,7 @@ def test_archive_roundtrip_is_stable_and_denies_authority(files):
     assert raw == preview.make_archive(COMMIT, TREE, dict(reversed(list(files.items()))))
     manifest, recovered = verify(raw)
     assert recovered == files
-    assert manifest["schema_version"] == "sre.readonly-preview/v4"
+    assert manifest["schema_version"] == "sre.readonly-preview/v5"
     assert manifest["source_commit"] == COMMIT and manifest["source_tree"] == TREE
     assert manifest["platform"] == "linux-amd64"
     assert manifest["synthetic_demo"] is True
@@ -153,5 +153,11 @@ def test_v2_requires_complete_worker_inventory(files, name):
 
 def test_v4_requires_separate_event_rbac(files):
     raw = archive_parts(files, skip="demo/go-observe/sre-agent-event-rbac.yaml")
+    with pytest.raises(ValueError, match="inventory|manifest"):
+        verify(raw)
+
+
+def test_v5_requires_ccp_gpu_smoke(files):
+    raw = archive_parts(files, skip="scripts/verify_installed_ccp_gpu.py")
     with pytest.raises(ValueError, match="inventory|manifest"):
         verify(raw)

@@ -71,7 +71,7 @@ def test_install_smokes_final_venv_then_publishes(archive, tmp_path, monkeypatch
             raise ValueError("pip failed")
         venv.mkdir()
     def smoke(root, work, venv, version, env):
-        assert root == dest and venv.is_dir() and version == "v4"
+        assert root == dest and venv.is_dir() and version == "v5"
         assert not (root / "installation.json").exists()
         for name, content in files.items():
             assert (root / name).read_bytes() == content

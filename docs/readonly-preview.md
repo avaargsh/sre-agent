@@ -6,7 +6,7 @@ dependencies, and a content inventory. Package schema v2 also includes the
 existing one-shot alert receiver, worker v4, local status, topology/rollout
 replay scripts and scoped RBAC examples. It contains no live credentials or
 raw production observations. Package schema v3 adds the Event supplement
-entrypoint; schema v4 adds the separate Event-only RBAC and native synthetic Event replay/verification smoke. Complete historical v1, v2 and v3 archives remain verifiable.
+entrypoint; schema v4 adds the separate Event-only RBAC and native synthetic Event replay/verification smoke. Schema v5 adds mandatory installed CCP GPU aggregate and Endpoint reference-context smoke, using only synthetic data. Complete historical v1–v4 archives remain verifiable.
 It is not a production release,
 permission boundary, source authentication, verified root cause or verified
 recovery. Only the read-only/offline workflow is accepted here. Do not run
@@ -54,7 +54,7 @@ cd "$HOME/sre-agent-preview"
 bin/sre-agent verify-bundle --scenario --file benchmarks/scenarios/checkout-latency.json
 ```
 
-The new installer also accepts complete historical v1–v4 archives with their
+The new installer also accepts complete v1–v5 archives with their
 own independent pins. Its receipt is local content verification and synthetic
 smoke, not an issuer signature or production eligibility.
 
@@ -95,7 +95,7 @@ recomputed observations and digest-linked unverified hypotheses, not a
 real Kubernetes fault or independent root-cause or recovery proof.
 
 
-## Installed alert investigation (preview packages v2–v4)
+## Installed alert investigation (preview packages v2–v5)
 
 From the extracted package, use the same native and installed Python CLI
 without building from source:
@@ -118,7 +118,7 @@ readers are never auto-applied. The optional timeline uses the separate
 setup remains in the source repository. No automatic repairs, retries or production
 deployment are enabled.
 
-The version-specific offline smoke checks seven v2 or eight v3/v4 operator entrypoints,
+The version-specific offline smoke checks seven v2 or eight v3/v4/v5 operator entrypoints,
 admits a synthetic alert with the actual native planner, verifies exact
 delivery reuse and observes a private PENDING result store without querying
 Kubernetes or Prometheus. It does **not** run a live worker investigation,
@@ -127,7 +127,7 @@ A separately obtained native control-plane/Kind proof must be evaluated
 against its own exact source revision and scope. Do not expose the local
 Python receiver as a production ingress.
 
-For schema v3 and v4, the extracted package additionally provides:
+For schema v3–v5, the extracted package additionally provides:
 
 ```bash
 .venv/bin/python demo/go-observe/render_alert_event_report.py --help
@@ -157,3 +157,27 @@ DNS capture plus independent offline replay on another host, see
 `docs/local-kind-gate.md` in the exact source checkout.
 It is not part of the offline preview package and cannot substitute for
 hosted CI or the remaining release gates.
+
+## Installed CCP GPU context (v5)
+
+This preview adds a synthetic, offline self-test of both new read-only
+commands. It uses a historical test clock and **fabricated** GPU, kubelet
+reference and Endpoint records, not real device or cluster observations.
+
+```bash
+.venv/bin/python scripts/verify_installed_ccp_gpu.py --cli "$PWD/.venv/bin/agentic-aiops"
+```
+
+Successful installation requires one reported Pod identity match with one
+plugin reference and one DRA claim reference, an unchanged baseline RCA,
+no raw individual identifiers in the GPU context, three rejected pin/identity
+conflicts and a missing-identity case that cannot produce a positive match.
+Build and independently downloaded install receipts must agree.
+
+To inspect an operator-authorized real CCP archive separately, use
+`agentic-aiops render-ccp-gpu-capture --help` and
+`agentic-aiops render-endpoint-capture --help` for explicit external archive,
+producer commit, scope, Node UID and historical evaluation clock pins.
+No tenant attribution, physical GPU mapping, actual GPU or kubelet collection,
+root-cause verification, capacity authority or execution permission is granted.
+Do not distribute host-wide observations across tenant boundaries.
