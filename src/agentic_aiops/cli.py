@@ -154,8 +154,22 @@ def main() -> None:
             endpoint.error("GPU context pins require --ccp-gpu-capture")
         if args.ccp_gpu_capture is not None and (args.format != "rca-json" or not all(gpu_pins)):
             endpoint.error("GPU context requires --format rca-json and all independent archive/scope/clock pins")
+        context = None
+        if args.ccp_gpu_capture is not None:
+            from .ccp_gpu_capture import build_ccp_gpu_context
+
+            try:
+                summary, context = build_ccp_gpu_context(
+                    args.path, args.ccp_gpu_capture,
+                    endpoint_sha256=args.endpoint_sha256, sha256=args.gpu_sha256,
+                    producer_sha=args.gpu_producer_sha, node=args.gpu_node,
+                    node_uid=args.gpu_node_uid, namespace=args.gpu_namespace, as_of=args.gpu_as_of,
+                )
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+                endpoint.error("UNKNOWN: GPU incident context rejected; no RCA emitted")
         try:
-            summary = summarize_endpoint_capture(args.path)
+            if context is None:
+                summary = summarize_endpoint_capture(args.path)
             if args.format == "rca-json":
                 summary = render_endpoint_rca(summary)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -165,18 +179,8 @@ def main() -> None:
                 summary = attach_topology_context(summary, args.topology_snapshot)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 endpoint.error("invalid or mismatched topology snapshot")
-        if args.ccp_gpu_capture is not None:
-            from .ccp_gpu_capture import build_ccp_gpu_context
-
-            try:
-                summary["ccp_gpu_context"] = build_ccp_gpu_context(
-                    summary["endpoint_observation"], args.ccp_gpu_capture,
-                    endpoint_sha256=args.endpoint_sha256, sha256=args.gpu_sha256,
-                    producer_sha=args.gpu_producer_sha, node=args.gpu_node,
-                    node_uid=args.gpu_node_uid, namespace=args.gpu_namespace, as_of=args.gpu_as_of,
-                )
-            except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
-                endpoint.error("UNKNOWN: GPU incident context rejected; no RCA emitted")
+        if context is not None:
+            summary["ccp_gpu_context"] = context
         print(json.dumps(summary, indent=2, allow_nan=False))
         return
 

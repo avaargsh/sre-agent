@@ -1,4 +1,5 @@
 import copy
+import base64
 import hashlib
 import json
 import os
@@ -222,6 +223,127 @@ class GPUIncidentContextTests(unittest.TestCase):
         result = self.run_cli(command)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def bind_endpoint_reference(self, **ref_overrides):
+        """Synthetic matching endpoint read overlaps the CCP reference read."""
+        report = self.endpoint["report"]
+        report["collection_started_at"] = "2026-12-05T00:00:04Z"
+        report["observed_at"] = "2026-12-05T00:00:07Z"
+        for i, read in enumerate(report["read_timeline"], 4):
+            read["started_at"] = f"2026-12-05T00:00:0{i}Z"
+            read["completed_at"] = f"2026-12-05T00:00:0{i+1}Z"
+        slices = json.loads(base64.b64decode(self.endpoint["endpoint_slices_raw"]))
+        item = slices["items"][0]
+        item["metadata"]["ownerReferences"][0]["controller"] = True
+        item["endpoints"][0]["nodeName"] = "gpu-worker"
+        item["endpoints"][0]["targetRef"] = {
+            "apiVersion": "v1", "kind": "Pod", "namespace": "demo",
+            "name": "infer", "uid": "pod-uid", **ref_overrides,
+        }
+        self.write_slices(slices)
+        return slices
+
+    def write_slices(self, slices):
+        raw = json.dumps(slices).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        self.endpoint["endpoint_slices_raw"] = base64.b64encode(raw).decode()
+        self.endpoint["report"]["endpoint_slices_sha256"] = digest
+        self.endpoint["report"]["read_timeline"][1]["response_sha256"] = digest
+
+    def context(self):
+        run = self.run_cli(self.command())
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)["ccp_gpu_context"]
+
+    def test_reported_reference_chain_matches_without_attribution(self):
+        slices = self.bind_endpoint_reference()
+        # Same Pod may appear in multiple addresses/slices, never count twice.
+        slices["items"][0]["endpoints"].append(copy.deepcopy(slices["items"][0]["endpoints"][0]))
+        self.write_slices(slices)
+        context = self.context()
+        chain = context["reported_reference_chain"]
+        self.assertEqual(chain["status"], "REPORTED_POD_REFERENCE_MATCH")
+        self.assertEqual(chain["matched_pod_count"], 1)
+        self.assertEqual(chain["matched_plugin_reference_count"], 1)
+        self.assertEqual(chain["matched_claim_reference_count"], 0)
+        self.assertNotIn("pod-uid", json.dumps(context))
+        self.assertNotIn('"infer"', json.dumps(context))
+        self.assertNotIn(UUID, json.dumps(context))
+        self.assertIs(context["same_cluster_verified"], False)
+        self.assertIs(context["service_to_gpu_verified"], False)
+        self.assertIs(chain["physical_gpu_mapping_verified"], False)
+        self.assertIs(context["execution_authorized"], False)
+
+    def test_only_matched_pod_references_count_including_dra(self):
+        self.bind_endpoint_reference()
+        refs = self.gpu["observation"]["references"]
+        refs["Snapshot"]["ClaimReferences"] = [
+            {"Namespace": "demo", "Pod": "infer", "Container": "engine",
+             "ClaimNamespace": "demo", "ClaimName": "inference-claim"},
+            {"Namespace": "demo", "Pod": "unrelated", "Container": "engine",
+             "ClaimNamespace": "demo", "ClaimName": "other-claim"},
+        ]
+        other = copy.deepcopy(refs["Pods"][0])
+        other.update(Name="unrelated", UID="unrelated-uid")
+        refs["Pods"].append(other)
+        chain = self.context()["reported_reference_chain"]
+        self.assertEqual(chain["matched_pod_count"], 1)
+        self.assertEqual(chain["matched_plugin_reference_count"], 1)
+        self.assertEqual(chain["matched_claim_reference_count"], 1)
+        self.assertNotIn("inference-claim", json.dumps(chain))
+        self.assertNotIn("unrelated", json.dumps(chain))
+        self.assertIs(chain["complete_occupancy_known"], False)
+
+    def test_missing_uid_node_or_service_owner_never_promotes(self):
+        for missing in ("uid", "nodeName", "ownerReferences"):
+            with self.subTest(missing=missing):
+                slices = self.bind_endpoint_reference()
+                item = slices["items"][0]
+                if missing == "uid":
+                    del item["endpoints"][0]["targetRef"]["uid"]
+                elif missing == "nodeName":
+                    del item["endpoints"][0]["nodeName"]
+                else:
+                    del item["metadata"]["ownerReferences"]
+                    item["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"] = "manual"
+                self.write_slices(slices)
+                chain = self.context()["reported_reference_chain"]
+                self.assertEqual(chain["matched_pod_count"], 0)
+                self.assertNotEqual(chain["status"], "REPORTED_POD_REFERENCE_MATCH")
+
+    def test_explicit_identity_conflicts_and_aliases_rejected(self):
+        for change in ("uid", "name", "nodeName", "Uid", "namespace"):
+            with self.subTest(change=change):
+                slices = self.bind_endpoint_reference()
+                endpoint = slices["items"][0]["endpoints"][0]
+                if change == "nodeName":
+                    endpoint[change] = "other-node"
+                else:
+                    endpoint["targetRef"][change] = "other"
+                self.write_slices(slices)
+                self.assert_denied(self.command())
+
+    def test_interval_or_read_digest_mismatch_no_positive_match(self):
+        self.bind_endpoint_reference()
+        report = self.endpoint["report"]
+        report["read_timeline"][1]["completed_at"] = "2026-12-05T00:00:04.999999999Z"
+        report["read_timeline"][1]["started_at"] = "2026-12-05T00:00:04Z"
+        chain = self.context()["reported_reference_chain"]
+        self.assertNotEqual(chain["status"], "REPORTED_POD_REFERENCE_MATCH")
+        self.assertEqual(chain["matched_pod_count"], 0)
+        self.bind_endpoint_reference()
+        report["read_timeline"][1]["response_sha256"] = "0"*64
+        self.assertEqual(self.context()["reported_reference_chain"]["matched_pod_count"], 0)
+        for key, value in (("response_resource_version", "other"),
+                           ("request_label_selector", "other"),
+                           ("request_consistency", "UNKNOWN")):
+            with self.subTest(key=key):
+                # Restore the read record to the fixture's original values.
+                ref = export_demo_fixture("readiness")["capture"]["report"]["read_timeline"][1]
+                report["read_timeline"][1].update(ref)
+                self.bind_endpoint_reference()
+                report["read_timeline"][1][key] = value
+                self.assertEqual(self.context()["reported_reference_chain"]["matched_pod_count"], 0)
 
     def test_attached_context_leaves_existing_rca_identical(self):
         command = self.command()

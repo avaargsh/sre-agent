@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 
 from .endpoint_input import read_bounded_input
-from .endpoint_report import _unique_object
+from .endpoint_report import _load_endpoint_capture, _unique_object
 
 MAX_CAPTURE_BYTES = 10 << 20
 MAX_DEVICES = 4096
@@ -106,7 +106,7 @@ def _reference_summary(refs, *, node, node_uid, namespace):
     _require(start <= finish)
     plugins = _rows(snap["PluginAssignments"], MAX_REFERENCES)
     claims = _rows(snap["ClaimReferences"], MAX_REFERENCES - len(plugins))
-    pods, uids = set(), set()
+    pods, uids = {}, set()
     for row in _rows(r["Pods"], 1000):
         p = _record(row, "Namespace Name UID ResourceVersion NodeName Deleting")
         _require(p["Namespace"] == namespace and p["NodeName"] == node and p["Deleting"] is False)
@@ -114,7 +114,7 @@ def _reference_summary(refs, *, node, node_uid, namespace):
         _dns_name(name)
         _identifier(p["ResourceVersion"])
         _require(name not in pods and uid not in uids)
-        pods.add(name)
+        pods[name] = {"uid": uid, "plugin": 0, "claim": 0}
         uids.add(uid)
     referenced = set()
     for rows, fields in ((plugins, "Namespace Pod Container ResourceName DeviceID"),
@@ -126,24 +126,25 @@ def _reference_summary(refs, *, node, node_uid, namespace):
             _require(values not in seen and item["Namespace"] == namespace and item["Pod"] in pods)
             if "ClaimNamespace" in item:
                 _require(item["ClaimNamespace"] == namespace)
+            pods[item["Pod"]]["claim" if "ClaimNamespace" in item else "plugin"] += 1
             seen.add(values)
             referenced.add(item["Pod"])
-    _require(referenced == pods)
+    _require(referenced == pods.keys())
     return start, finish, {
         "state": "POSITIVE_REFERENCES_REPORTED" if plugins or claims else "NO_POSITIVE_REFERENCES_REPORTED",
         "plugin_reference_count": len(plugins),
         "claim_reference_count": len(claims),
         "reported_pod_count": len(pods),
         "complete_occupancy_known": False,
-    }
+    }, pods
 
 
 def _max_reported(devices, field):
     return max((d[field] for d in devices if d[field] is not None), default=None)
 
 
-def summarize_ccp_gpu_capture(path: str | Path, *, sha256: str, producer_sha: str,
-                              node: str, node_uid: str, namespace: str, as_of: str) -> dict:
+def _load_ccp_gpu_capture(path: str | Path, *, sha256: str, producer_sha: str,
+                          node: str, node_uid: str, namespace: str, as_of: str) -> tuple:
     """Return an unverified aggregate only after archive and scope pin checks.
 
     as_of is an independent evaluation clock for historical replay, not a
@@ -172,14 +173,14 @@ def summarize_ccp_gpu_capture(path: str | Path, *, sha256: str, producer_sha: st
     native = _record(observation["native"], "nvml nvidia_smi")
     n1, n2, nvml = _snapshot(native["nvml"], native=True)
     s1, s2, smi = _snapshot(native["nvidia_smi"], native=False)
-    r1, r2, refs = _reference_summary(observation["references"], node=node, node_uid=node_uid, namespace=namespace)
+    r1, r2, refs, pods = _reference_summary(observation["references"], node=node, node_uid=node_uid, namespace=namespace)
     _require(n1 <= n2 <= s1 <= s2 <= r1 <= r2 <= clock)
     _require(r2 - n1 <= 30 * NANO and clock - n1 <= 300 * NANO)
     _require(nvml.keys() == smi.keys())
     _require(all(abs(d["TotalBytes"] - smi[uid]["TotalMiB"] * MIB) <= MIB for uid, d in nvml.items()))
     devices = list(nvml.values())
     ecc = [d["VolatileUncorrectedECC"] for d in devices if d["VolatileUncorrectedECC"] is not None]
-    return {
+    summary = {
         "schema_version": "sre.ccp-gpu-capture-summary/v1",
         "archive_sha256": sha256,
         "reported_producer_sha": producer_sha,
@@ -207,16 +208,121 @@ def summarize_ccp_gpu_capture(path: str | Path, *, sha256: str, producer_sha: st
         "capacity_authority": False,
         "execution_authorized": False,
     }
+    return summary, pods, (r1, r2)
 
 
-def build_ccp_gpu_context(endpoint_summary: dict, path: str | Path, *,
+def summarize_ccp_gpu_capture(path: str | Path, *, sha256: str, producer_sha: str,
+                              node: str, node_uid: str, namespace: str, as_of: str) -> dict:
+    """Display only the aggregate, never individual Pod or device references."""
+    return _load_ccp_gpu_capture(path, sha256=sha256, producer_sha=producer_sha,
+                                node=node, node_uid=node_uid, namespace=namespace, as_of=as_of)[0]
+
+
+def _no_aliases(value, fields):
+    _require(type(value) is dict)
+    canonical = {field.casefold(): field for field in fields.split()}
+    _require(all(key.casefold() not in canonical or key == canonical[key.casefold()]
+                 for key in value))
+
+
+def _slice_read_window(report, slices, summary, start, finish):
+    """Only a reported read whose exact response is pinned can support a join."""
+    _no_aliases(report, "target collection_started_at observed_at read_timeline endpoint_slice_list_resource_version")
+    _no_aliases(report["target"], "namespace name uid")
+    _no_aliases(slices, "metadata items")
+    _no_aliases(slices.get("metadata", {}), "resourceVersion continue remainingItemCount")
+    timeline = report.get("read_timeline")
+    if type(timeline) is not list or len(timeline) != 3:
+        return None
+    fields = ("service_before", "endpoint_slices", "service_after")
+    names = ("service_get_before", "endpoint_slice_list", "service_get_after")
+    previous = start
+    windows = []
+    for read, field, name in zip(timeline, fields, names):
+        _no_aliases(read, "name started_at completed_at response_sha256 response_resource_version request_consistency request_label_selector")
+        if (read.get("name") != name
+                or read.get("response_sha256") != summary["source_sha256"][field]):
+            return None
+        a, b = _timestamp(read.get("started_at")), _timestamp(read.get("completed_at"))
+        if not previous <= a <= b <= finish:
+            return None
+        windows.append((a, b))
+        previous = b
+    version = slices.get("metadata", {}).get("resourceVersion")
+    if (not isinstance(version, str) or not version
+            or timeline[1].get("response_resource_version") != version
+            or report.get("endpoint_slice_list_resource_version") != version
+            or timeline[1].get("request_consistency") != "MOST_RECENT"
+            or timeline[1].get("request_label_selector") !=
+               "kubernetes.io/service-name=" + summary["target"]["name"]):
+        return None
+    return windows[1]
+
+
+def _reported_reference_chain(report, slices, summary, pods, reference_window, *, node, namespace, start, finish):
+    """Count reported identity intersections, not physical allocation or health."""
+    window = _slice_read_window(report, slices, summary, start, finish)
+    overlap = (None if window is None else
+               max(window[0], reference_window[0]) <= min(window[1], reference_window[1]))
+    matched = set()
+    if overlap:
+        uids = {p["uid"]: name for name, p in pods.items()}
+        for item in slices["items"]:
+            _no_aliases(item, "metadata endpoints")
+            meta = item["metadata"]
+            _no_aliases(meta, "namespace name uid labels ownerReferences")
+            owners = meta.get("ownerReferences") or []
+            for owner in owners:
+                _no_aliases(owner, "kind apiVersion name uid controller")
+            if (meta["labels"].get("endpointslice.kubernetes.io/managed-by") != "endpointslice-controller.k8s.io"
+                    or not any(owner.get("kind") == "Service" and owner.get("controller") is True
+                               for owner in owners)):
+                continue
+            # _load_endpoint_capture already requires this Service owner UID,
+            # API version, name and namespace to agree with the archived target.
+            for endpoint in _rows(item.get("endpoints"), MAX_REFERENCES):
+                _no_aliases(endpoint, "targetRef nodeName")
+                ref = endpoint.get("targetRef")
+                if ref is None:
+                    continue
+                _no_aliases(ref, "apiVersion kind namespace name uid")
+                if ref.get("kind") != "Pod" or ref.get("apiVersion") != "v1":
+                    continue
+                name, uid, ns = (ref.get(k) for k in ("name", "uid", "namespace"))
+                for value in (name, uid, ns, endpoint.get("nodeName")):
+                    if value is not None:
+                        _identifier(value)
+                if not all((name, uid, ns)):
+                    continue
+                if name in pods or uid in uids:
+                    _require(ns == namespace and name in pods and pods[name]["uid"] == uid)
+                    if endpoint.get("nodeName") is not None:
+                        _require(endpoint["nodeName"] == node)
+                        matched.add(name)
+    status = ("ENDPOINT_SLICE_READ_UNBOUND" if overlap is None else
+              "REFERENCE_WINDOWS_NOT_OVERLAPPING" if not overlap else
+              "REPORTED_POD_REFERENCE_MATCH" if matched else "NO_REPORTED_MATCH")
+    return {
+        "status": status,
+        "reported_reference_windows_overlap": overlap,
+        "matched_pod_count": len(matched),
+        "matched_plugin_reference_count": sum(pods[name]["plugin"] for name in matched),
+        "matched_claim_reference_count": sum(pods[name]["claim"] for name in matched),
+        "node_uid_independently_verified": False,
+        "physical_gpu_mapping_verified": False,
+        "complete_occupancy_known": False,
+    }
+
+
+def build_ccp_gpu_context(endpoint_path: str | Path, path: str | Path, *,
                           endpoint_sha256: str, sha256: str, producer_sha: str,
-                          node: str, node_uid: str, namespace: str, as_of: str) -> dict:
-    """Co-display independently pinned archives, never join Service to GPU.
+                          node: str, node_uid: str, namespace: str, as_of: str) -> tuple[dict, dict]:
+    """Co-display pinned archives and compare reported Pod references only.
 
-    The Endpoint summary must come from the local archive renderer. Its
+    Both files are read once; neither archive is authenticated. The Endpoint
     classification remains a reported claim, not native Oracle replay.
     """
+    endpoint_summary, report, slices = _load_endpoint_capture(endpoint_path)
     _require(type(endpoint_sha256) is str
              and re.fullmatch(r"[0-9a-f]{64}", endpoint_sha256) is not None)
     _require(endpoint_summary["capture_sha256"] == endpoint_sha256)
@@ -225,19 +331,22 @@ def build_ccp_gpu_context(endpoint_summary: dict, path: str | Path, *,
     start = _timestamp(endpoint_summary["reported_collection_started_at"])
     finish = _timestamp(endpoint_summary["reported_observed_at"])
     _require(start <= finish <= clock and clock - start <= 300 * NANO)
-    gpu = summarize_ccp_gpu_capture(path, sha256=sha256, producer_sha=producer_sha,
-                                    node=node, node_uid=node_uid, namespace=namespace,
-                                    as_of=as_of)
+    gpu, pods, reference_window = _load_ccp_gpu_capture(path, sha256=sha256, producer_sha=producer_sha,
+                                                       node=node, node_uid=node_uid, namespace=namespace,
+                                                       as_of=as_of)
     gpu_start = _timestamp(gpu["reported_capture_started_at"])
     gpu_finish = _timestamp(gpu["reported_capture_finished_at"])
     _require(max(start, gpu_start) <= min(finish, gpu_finish))
-    return {
+    context = {
         "schema_version": "sre.ccp-gpu-incident-context/v1",
         "endpoint_capture_sha256": endpoint_sha256,
         "gpu_observation": gpu,
         "association": "REPORTED_NAMESPACE_AND_TIME_WINDOW_ONLY",
         "reported_namespace_matches": True,
         "reported_time_windows_overlap": True,
+        "reported_reference_chain": _reported_reference_chain(
+            report, slices, endpoint_summary, pods, reference_window,
+            node=node, namespace=namespace, start=start, finish=finish),
         "same_cluster_verified": False,
         "service_to_node_verified": False,
         "service_to_gpu_verified": False,
@@ -251,3 +360,4 @@ def build_ccp_gpu_context(endpoint_summary: dict, path: str | Path, *,
         "capacity_authority": False,
         "execution_authorized": False,
     }
+    return endpoint_summary, context
