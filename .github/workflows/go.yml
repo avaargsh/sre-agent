@@ -219,6 +219,7 @@ jobs:
           export SRE_KUBECTL_BIN="$RUNNER_TEMP/sre-kube-lab/kubectl"
           export SRE_KUBE_CONTROLLER_MANAGER_BIN="$RUNNER_TEMP/sre-kube-lab/kube-controller-manager"
           export SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent"
+          export SRE_ENDPOINT_CONTROLLER_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops"
           export SRE_ENDPOINT_CONTROLLER_EXPECTED_SHA="${{ github.sha }}"
           export SRE_ENDPOINT_CONTROLLER_PROOF="$RUNNER_TEMP/sre-kube-proof/endpointslice-controller"
           python -m pytest -v tests/test_endpoint_controller_live.py

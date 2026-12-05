@@ -12,12 +12,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from urllib.parse import urlencode
 
 import pytest
 
 from kube_api_lab import NS, PODS, SELECTED, native_kube_lab, ports, private_write, process, wait_ready
+from ccp_gpu_fixture import SHA as CCP_FIXTURE_SHA, fixture as ccp_wire_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE_BASE = f"/api/v1/namespaces/{NS}/services"
@@ -71,6 +73,71 @@ def proxy_ready(port):
         conn.close()
 
 
+def ccp_context_fixture(group, capture, node, node_meta, pod_bytes):
+    """Pair unmodified controller evidence with an explicitly synthetic GPU fixture.
+
+    GPU telemetry and reference times are fabricated from the captured window;
+    Pod/Node identities are from the disposable API. This is wire compatibility
+    only, not a CCP collection, kubelet observation or GPU attribution.
+    """
+    raw = ccp_wire_fixture()
+    raw["build"] = f"compute-control-panel controller-identity-fixture (commit {CCP_FIXTURE_SHA}, built synthetic)"
+    obs = raw["observation"]
+    obs["node_name"] = node
+    refs = obs["references"]
+    refs.update(Namespace=NS, NodeUID=node_meta["uid"], NodeResourceVersion=node_meta["resourceVersion"])
+    pod = next(row["metadata"] for row in json.loads(pod_bytes)["items"] if row["metadata"]["name"] == NAMES[0])
+    refs["Pods"] = [{"Namespace": NS, "Name": pod["name"], "UID": pod["uid"],
+                     "ResourceVersion": pod["resourceVersion"], "NodeName": node, "Deleting": False}]
+    refs["Snapshot"]["PluginAssignments"][0].update(Namespace=NS, Pod=pod["name"], Container="checkout")
+    refs["Snapshot"]["ClaimReferences"] = [{"Namespace": NS, "Pod": pod["name"],
+        "Container": "checkout", "ClaimNamespace": NS, "ClaimName": "synthetic-claim"}]
+    report = capture["report"]
+    start = report["collection_started_at"]
+    for sample in obs["native"].values():
+        sample.update(StartedAt=start, FinishedAt=start)
+    refs["Snapshot"].update(StartedAt=report["read_timeline"][1]["started_at"],
+                            FinishedAt=report["read_timeline"][1]["completed_at"])
+    path = group / "ccp-synthetic-gpu.json"
+    path.write_text(json.dumps(raw, sort_keys=True) + "\n")
+    cli = os.environ.get("SRE_ENDPOINT_CONTROLLER_RCA_CLI")
+    command = [str(Path(cli).resolve(strict=True))] if cli else [sys.executable, "-m", "agentic_aiops.cli"]
+    # CI supplies the fresh installed wheel CLI; do not allow source imports
+    # or pip/Python settings to shadow it in that mode.
+    env = ({k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+           | {"PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1"}) if cli else os.environ.copy()
+    base = command + ["render-endpoint-capture", str(group / "capture.json"), "--format", "rca-json"]
+    args = ["--ccp-gpu-capture", str(path), "--endpoint-sha256", file_sha256(group / "capture.json"),
+            "--gpu-sha256", file_sha256(path), "--gpu-producer-sha", CCP_FIXTURE_SHA,
+            "--gpu-node", node, "--gpu-node-uid", node_meta["uid"], "--gpu-namespace", NS,
+            "--gpu-as-of", report["observed_at"]]
+    def call(argv):
+        result = subprocess.run(argv, env=env, capture_output=True, timeout=20, check=True)
+        assert not result.stderr
+        return result.stdout
+    baseline = call(base)
+    joint = call(base + args)
+    parsed = json.loads(joint)
+    context = parsed.pop("ccp_gpu_context")
+    assert parsed == json.loads(baseline)
+    chain = context["reported_reference_chain"]
+    assert chain["status"] == "REPORTED_POD_REFERENCE_MATCH"
+    assert chain["matched_pod_count"] == chain["matched_plugin_reference_count"] == chain["matched_claim_reference_count"] == 1
+    assert all(context[key] is False for key in ("same_cluster_verified", "service_to_node_verified",
+        "service_to_gpu_verified", "source_authenticated", "root_cause_verified", "recovery_verified",
+        "collection_authorized", "capacity_authority", "execution_authorized",
+        "business_impact_verified", "independently_verified"))
+    assert chain["physical_gpu_mapping_verified"] is False
+    encoded = json.dumps(context)
+    assert all(value not in encoded for value in (pod["uid"], pod["name"], "opaque-device", "synthetic-claim"))
+    wrong = args.copy()
+    wrong[wrong.index("--gpu-sha256") + 1] = "0"*64
+    denied = subprocess.run(base + wrong, env=env, capture_output=True, timeout=20)
+    assert denied.returncode == 2 and not denied.stdout
+    (group / "ccp-synthetic-rca.json").write_bytes(joint)
+    (group / "ccp-baseline-rca.json").write_bytes(baseline)
+
+
 def test_real_endpointslice_controller_readiness_reconciliation(tmp_path):
     names = ("SRE_KUBE_APISERVER_BIN", "SRE_ETCD_BIN", "SRE_KUBECTL_BIN",
              "SRE_KUBE_CONTROLLER_MANAGER_BIN", "SRE_ENDPOINT_ORACLE_NATIVE")
@@ -93,8 +160,10 @@ def test_real_endpointslice_controller_readiness_reconciliation(tmp_path):
         private = Path(private)
         with native_kube_lab(private / "lab", ROOT, api, etcd, kubectl) as lab:
             node = "endpoint-fixture-worker"
-            lab.admin_request("POST", "/api/v1/nodes", {"apiVersion": "v1", "kind": "Node",
+            node_bytes = lab.admin_request("POST", "/api/v1/nodes", {"apiVersion": "v1", "kind": "Node",
                               "metadata": {"name": node}, "spec": {}})
+            node_meta = json.loads(node_bytes)["metadata"]
+            (evidence / "admin-node.json").write_bytes(node_bytes)
             # The Node and Pod status are fixture data; a Binding only supplies
             # the Pod node identity, not scheduler or runtime evidence.
             for name in NAMES:
@@ -185,6 +254,7 @@ def test_real_endpointslice_controller_readiness_reconciliation(tmp_path):
                                        ("admin-pods.json", pod_bytes), ("replay.json", replay)):
                         (group / name).write_bytes(blob)
                     (group / "capture.sha256").write_text(pin + "\n")
+                    ccp_context_fixture(group, capture, node, node_meta, pod_bytes)
             # All proof is selected explicitly; never copy the private lab tree.
             if destination:
                 assert git("rev-parse", "HEAD") == expected_sha and git("rev-parse", "HEAD^{tree}") == tree

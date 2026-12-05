@@ -465,6 +465,17 @@ bytes and the same two Pod UIDs; each capture replays through the native CLI
 and is corroborated by an admin read at the exact collection resourceVersion.
 Unauthorized Service/EndpointSlice writes, Pod and Secret reads are denied.
 
+Each unmodified controller capture is also paired with an explicitly
+synthetic CCP GPU/reference archive whose Pod/Node identity comes from the
+disposable API and whose simulated observation times align with the captured
+read interval. The fresh installed Python CLI must match one reported Pod,
+one device-plugin and one DRA claim reference in each phase, leave the
+baseline RCA unchanged, reject a wrong digest and preserve all authority
+flags as false. In Kubernetes 1.34.1 the controller omits optional
+`targetRef.apiVersion`; the join accepts omission or explicit `v1` but does
+not promote other explicit values. This tests real controller wire
+compatibility, not actual CCP collection, kubelet or hardware.
+
 Manual invocation in an exact clean checkout (use independently verified
 binaries, including the controller-manager executable pin in `go.yml`):
 
@@ -474,13 +485,15 @@ SRE_ETCD_BIN=/verified/etcd \
 SRE_KUBECTL_BIN=/verified/kubectl \
 SRE_KUBE_CONTROLLER_MANAGER_BIN=/verified/kube-controller-manager \
 SRE_ENDPOINT_ORACLE_NATIVE=/verified/sre-agent \
+SRE_ENDPOINT_CONTROLLER_RCA_CLI=/verified/venv/bin/agentic-aiops \
 SRE_ENDPOINT_CONTROLLER_EXPECTED_SHA="$(git rev-parse HEAD)" \
 SRE_ENDPOINT_CONTROLLER_PROOF=/new/private/proof-directory \
   python -m pytest -v tests/test_endpoint_controller_live.py
 ```
 
 The optional proof directory contains the three original native captures,
-admin Pod/Service/EndpointSlice bytes, replay receipts, RBAC results and
+admin Node/Pod/Service/EndpointSlice bytes, replay receipts, RBAC results,
+explicitly synthetic CCP archives and joint/baseline RCA outputs, and a
 manifest with source/binary/file digests. It does not contain kubeconfigs,
 credentials, a real kubelet or a traffic probe. This is controller convergence
 on operator-authored Pod status only; it does not replace the dedicated Kind

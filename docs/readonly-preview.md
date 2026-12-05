@@ -168,7 +168,9 @@ reference and Endpoint records, not real device or cluster observations.
 .venv/bin/python scripts/verify_installed_ccp_gpu.py --cli "$PWD/.venv/bin/agentic-aiops"
 ```
 
-Successful installation requires one reported Pod identity match with one
+The synthetic EndpointSlice uses the real controller wire shape (optional
+Pod `targetRef.apiVersion` omitted). Successful installation requires one
+reported Pod identity match with one
 plugin reference and one DRA claim reference, an unchanged baseline RCA,
 no raw individual identifiers in the GPU context, three rejected pin/identity
 conflicts and a missing-identity case that cannot produce a positive match.

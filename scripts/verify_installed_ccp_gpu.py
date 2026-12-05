@@ -83,7 +83,9 @@ def synthetic_endpoint(fixture):
     item = slices["items"][0]
     item["metadata"]["ownerReferences"][0]["controller"] = True
     item["endpoints"][0]["nodeName"] = "gpu-worker"
-    item["endpoints"][0]["targetRef"] = {"apiVersion": "v1", "kind": "Pod", "namespace": "demo",
+    # Match real Kubernetes EndpointSlice controller wire shape: it omits
+    # optional ObjectReference.apiVersion for Pod references.
+    item["endpoints"][0]["targetRef"] = {"kind": "Pod", "namespace": "demo",
                                          "name": "synthetic-infer", "uid": "synthetic-infer-uid"}
     bind_slices(capture, slices)
     return capture, slices

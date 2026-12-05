@@ -286,7 +286,10 @@ def _reported_reference_chain(report, slices, summary, pods, reference_window, *
                 if ref is None:
                     continue
                 _no_aliases(ref, "apiVersion kind namespace name uid")
-                if ref.get("kind") != "Pod" or ref.get("apiVersion") != "v1":
+                # Kubernetes' EndpointSlice controller omits the optional
+                # ObjectReference.apiVersion for Pods. A present value must
+                # still be exactly core/v1; no other identity gate is relaxed.
+                if ref.get("kind") != "Pod" or ("apiVersion" in ref and ref["apiVersion"] != "v1"):
                     continue
                 name, uid, ns = (ref.get(k) for k in ("name", "uid", "namespace"))
                 for value in (name, uid, ns, endpoint.get("nodeName")):
