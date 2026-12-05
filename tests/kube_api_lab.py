@@ -361,7 +361,7 @@ class KubeLab:
 
 
 @contextlib.contextmanager
-def native_kube_lab(root, repo, apiserver, etcd, kubectl):
+def native_kube_lab(root, repo, apiserver, etcd, kubectl, *, audit_user=None):
     root.mkdir(mode=0o700)
     api_port, client_port, peer_port = ports(3)
     ca, key, sa = root / "server.pem", root / "server.key", root / "service-account.key"
@@ -392,6 +392,15 @@ def native_kube_lab(root, repo, apiserver, etcd, kubectl):
                 f"--tls-private-key-file={key}", "--service-cluster-ip-range=10.96.0.0/24",
                 f"--service-account-issuer={url}", f"--service-account-key-file={sa}",
                 f"--service-account-signing-key-file={sa}", f"--cert-dir={root / 'certs'}"]
+    if audit_user is not None:
+        # Metadata-only, restricted to one disposable ServiceAccount. Never
+        # persist request/response bodies or credentials in transferable proof.
+        policy = root / "audit-policy.json"
+        private_write(policy, json.dumps({"apiVersion": "audit.k8s.io/v1", "kind": "Policy",
+            "omitStages": ["RequestReceived"], "rules": [
+                {"level": "Metadata", "users": [audit_user]}, {"level": "None"}]}))
+        api_args += [f"--audit-policy-file={policy}", f"--audit-log-path={root / 'audit.jsonl'}",
+                     "--audit-log-mode=blocking"]
     lab = KubeLab(api_port, ca, admin, str(kubectl), config, reader_file)
     def etcd_health():
         conn = http.client.HTTPConnection("127.0.0.1", client_port, timeout=3)
