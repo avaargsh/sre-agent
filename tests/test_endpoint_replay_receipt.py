@@ -29,7 +29,9 @@ def evidence(tmp_path):
         "execution_authorized": False,
     }
     pred = {"schema_version": "sre.endpoint-observation/v1",
-            "classification": "READY_ENDPOINTS_OBSERVED", "ready_endpoints": 2}
+            "classification": "READY_ENDPOINTS_OBSERVED", "ready_endpoints": 2,
+            "service": {}, "endpoint_slices": {}, "list_resource_version": "123",
+            "expected_selector": {"app": "checkout-api"}}
     receipt.write_text(json.dumps(body), encoding="utf-8")
     prediction.write_text(json.dumps(pred), encoding="utf-8")
     return archive, pin, receipt, prediction, body, pred

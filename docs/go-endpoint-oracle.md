@@ -20,6 +20,20 @@ a backend crash, downscale, readiness failure, failed rollout, lack of eligible
 Pods, or EndpointSlice-controller fault. Accordingly, the model-independent
 baseline uses **NO_READY_ENDPOINTS_OBSERVED**, not BACKEND_DOWN_CONFIRMED.
 
+## Readiness-only lab incident (candidate)
+
+The same disposable-Kind harness now includes a third phase sequence. It
+installs a lab-only readiness probe that checks the normal in-Pod health
+endpoint and a sentinel file. The test admin creates the sentinel in the
+two existing checkout containers, waits for zero ready endpoints and failed
+Service HTTP probes, then clears it and verifies recovery. An independent
+admin-side witness requires two desired/running replicas throughout, stable
+Deployment generation and Pod/ReplicaSet/container identities, unchanged
+restart counts, explicit Ready conditions, and successful direct in-Pod
+health checks and the expected sentinel state before/during/after. The observer still only reads Service and
+EndpointSlice resources and returns `NO_READY_ENDPOINTS_OBSERVED`, not a
+root-cause claim. No live execution is established by this source change.
+
 ## Read-only commands
 
 \`sre-agent diagnose-endpoints\` consumes frozen Kubernetes Service and
@@ -310,7 +324,7 @@ Kind proof or a production release approval.
 ### Incident evidence inventory
 
 After the control, fault, negative-input and recovery gates complete, the
-The disposable Kind harness requires `/tmp/go-endpoint-proof` to be
+kind harness freezes the proof inventory. The disposable Kind harness requires `/tmp/go-endpoint-proof` to be
 **absent at startup**. It creates private (0700) proof and scenario directories
 once, before any Kubernetes mutation, and rejects a pre-existing directory,
 file or symlink rather than merging runs or overwriting prior evidence.
@@ -318,11 +332,11 @@ Preserve or relocate the previous proof before retrying in a fresh disposable
 lab; the script never deletes previous incident evidence.
 
 Kind harness writes a create-only `incident-manifest.json` in the proof
-root. The versioned `sre.endpoint-lab-manifest/v1` inventory records 46
-required files (the three phases in both scenarios, observer archive and
-pin, replay receipt, unpacked sources, prediction, episode, evaluation and
-fault-specific evidence/negative cases). Optional preflight diagnostics are
-not inventoried. Each entry records a relative path, exact byte length and
+root. The versioned `sre.endpoint-lab-manifest/v2` inventory requires all three
+scenarios, including actual preflight Service/EndpointSlice pairs, the
+readiness-only Deployment/Pod/direct-health witness and the existing
+observer, replay, Oracle and negative-input evidence. Historical v1 proofs
+must use their producing revision for verification. Each entry records a relative path, exact byte length and
 SHA-256. No raw source bytes are copied into the manifest.
 
 From the repository checkout, after extracting a proof artifact into a trusted,
@@ -330,6 +344,7 @@ quiescent directory, run:
 
 ```bash
 python3 demo/go-endpoint/incident_manifest.py verify /path/to/go-endpoint-proof
+python3 demo/go-endpoint/readiness_witness.py verify /path/to/go-endpoint-proof/readiness
 ```
 
 Verification recomputes the canonical inventory and requires exact manifest
@@ -340,3 +355,302 @@ semantic correctness, atomic collection, causality or execution authority. The
 operator must retain a trusted manifest separately to detect coordinated
 replacement of both evidence and manifest. A manifest is not an acceptance
 verdict; the existing independent Oracle and CI gates remain mandatory.
+
+## Downloaded evidence → printable RCA (integration candidate)
+
+The artifact-roundtrip job verifies the downloaded v2 inventory and the
+readiness witness before it builds the exact producer revision and installs
+a non-editable Python wheel. It then runs:
+
+```bash
+python demo/go-endpoint/render_lab_rca.py \
+  --proof /absolute/downloaded-proof \
+  --out /absolute/new-report-directory \
+  --cli /absolute/venv/bin/agentic-aiops \
+  --native-cli /absolute/sre-agent \
+  --recheck-oracle
+```
+
+The new output directory must be outside the proof. Each of the control,
+scale-zero (`no-ready`) and readiness captures is copied into a private
+snapshot, checked against the lab manifest and archived replay/prediction,
+and replayed with the installed CLI. The lab uses its fixed target/selector/
+port plus the stable Service UID from the three test-admin Service snapshots;
+the local archive pin gives byte continuity, not independent provenance.
+With the mandatory CI `--recheck-oracle` gate, the same frozen manifest
+also binds all raw admin Service/EndpointSlice snapshots and exact three-probe
+records to the archived Episode. The verifier replays the observer capture,
+requires the Prediction's original raw sources to match it, then independently
+runs the native `evaluate-endpoints` and matches the archived evaluation bytes,
+expected verdict, and input digests. The convergence probe record, zero-Pod
+witness, and readiness-only witness are rechecked from private snapshots.
+A changed or re-packed Episode, inconsistent raw evidence, failed recovery
+probe, or forged evaluation rejects before any report is published.
+`oracle-recheck.json` is included in the output and its digest is bound
+by the RCA receipt. For source-only historical replay without this optional
+operator flag, no Oracle recheck receipt is emitted; that is not the CI gate.
+
+Both report formats must bind the capture and replay receipt. The final
+`rca-receipt.json` records the manifest, capture, replay and report digests.
+A mismatch in any case produces no successful report receipt; the original
+proof directory is never modified.
+
+The separate `go-endpoint-rca-<event-sha>` artifact contains three Markdown
+reports, three JSON reports, the independent Oracle recheck receipt and the binding receipt, only after all checks pass.
+The reports remain **UNKNOWN root cause**, with execution, recovery and
+production eligibility unverified. Replaying administratively supplied probes
+does not independently authenticate how the files were collected. This integration step does not replace the
+independent lab Oracle or prove that a live Kind run has taken place.
+
+### Readiness Event witness (separate supplemental gate)
+
+The live harness also creates a dedicated, namespace-scoped core/v1
+Event LIST-only ServiceAccount. The Endpoint observer retains its existing
+Service/EndpointSlice permissions and cannot list Events. Before injection,
+and after the stable running Pods are observed NotReady but before clearing
+the sentinel, the native CLI collects EventLists over HTTPS with the private
+Event token. The test admin independently requests the exact list
+resourceVersion with the same UID selector and limit. Both raw sources and
+the native redacted report are retained; JSON equality permits only
+serialization formatting differences. No credentials are archived.
+
+For both of the same checkout Pod UIDs, the during sample must contain a new
+retained kubelet-reported Warning/Unhealthy readiness-probe Event for the
+checkout container, or an increased occurrence counter for its existing Event
+UID. An unchanged, decreased, unrelated, liveness or wrong-container Event
+is not sufficient. Bounded polling allows delivery/aggregation lag; the
+first matching complete phase is retained, not the intermediate polls.
+The parent readiness witness still checks stable Deployment, Pod and
+container identities and direct health before/during/after. The independent
+Endpoint Oracle separately evaluates fault and recovery probes.
+
+The proof lives under `readiness-events/` alongside (not inside) the three
+v2 scenario inventories, with a receipt binding all nine readiness snapshot
+files and both phases of original EventLists, independent admin lists and
+native reports. Historical v2 manifest and RCA artifact layouts are
+unchanged; the new workflow requires the supplement before publishing the
+RCA and uploads its review receipt separately.
+
+After verifying the downloaded v2 manifest, use the exact producing native
+CLI to reproduce the receipt:
+
+```bash
+python3 demo/go-endpoint/event_witness.py review \
+  --parent /path/to/go-endpoint-proof/readiness \
+  --event-proof /path/to/go-endpoint-proof/readiness-events \
+  --native-cli /path/to/sre-agent > /tmp/event-review.json
+cmp /tmp/event-review.json /path/to/go-endpoint-proof/readiness-events/receipt.json
+```
+
+The receipt is a structural, lab-specific corroboration. Event retention,
+aggregation, timestamps, reporting labels and offline files do not establish
+authenticated source, precise event freshness, causality, recovery or
+production authority. Raw messages may contain sensitive data; the receipt
+has counts and identities only. The native control-plane unit integration
+uses operator-authored Event fixtures, not genuine kubelet events. Only a
+successful execution of the disposable Kind workload workflow can exercise
+the actual kubelet-generated path. Do not equate the control-plane test or
+downloaded replay with that live acceptance.
+
+### Actual EndpointSlice controller, without kubelet or Service data plane
+
+The Go contract job also runs `tests/test_endpoint_controller_live.py` against
+checksum-pinned Kubernetes 1.34.1 / etcd 3.6.4 processes. Only the real
+EndpointSlice controller creates and reconciles the slices. The test operator
+creates a synthetic Node, binds two fixture Pods to it and changes their Pod
+IP/Ready status, but does not author EndpointSlice status. A separate reader
+uses the existing endpoint-only RBAC and a private loopback `kubectl proxy`.
+The experiment observes **2 → 0 → 2** ready endpoints with the same Service
+bytes and the same two Pod UIDs; each capture replays through the native CLI
+and is corroborated by an admin read at the exact collection resourceVersion.
+Unauthorized Service/EndpointSlice writes, Pod and Secret reads are denied.
+
+Each unmodified controller capture is also paired with an explicitly
+synthetic CCP GPU/reference archive whose Pod/Node identity comes from the
+disposable API and whose simulated observation times align with the captured
+read interval. The fresh installed Python CLI must match one reported Pod,
+one device-plugin and one DRA claim reference in each phase, leave the
+baseline RCA unchanged, reject a wrong digest and preserve all authority
+flags as false. In Kubernetes 1.34.1 the controller omits optional
+`targetRef.apiVersion`; the join accepts omission or explicit `v1` but does
+not promote other explicit values. This tests real controller wire
+compatibility, not actual CCP collection, kubelet or hardware.
+
+Manual invocation in an exact clean checkout (use independently verified
+binaries, including the controller-manager executable pin in `go.yml`):
+
+```bash
+SRE_KUBE_APISERVER_BIN=/verified/kube-apiserver \
+SRE_ETCD_BIN=/verified/etcd \
+SRE_KUBECTL_BIN=/verified/kubectl \
+SRE_KUBE_CONTROLLER_MANAGER_BIN=/verified/kube-controller-manager \
+SRE_ENDPOINT_ORACLE_NATIVE=/verified/sre-agent \
+SRE_ENDPOINT_CONTROLLER_RCA_CLI=/verified/venv/bin/agentic-aiops \
+SRE_ENDPOINT_CONTROLLER_EXPECTED_SHA="$(git rev-parse HEAD)" \
+SRE_ENDPOINT_CONTROLLER_PROOF=/new/private/proof-directory \
+  python -m pytest -v tests/test_endpoint_controller_live.py
+```
+
+The optional proof directory contains the three original native captures,
+admin Node/Pod/Service/EndpointSlice bytes, replay receipts, RBAC results,
+explicitly synthetic CCP archives and joint/baseline RCA outputs, and a
+manifest with source/binary/file digests. It does not contain kubeconfigs,
+credentials, a real kubelet or a traffic probe. This is controller convergence
+on operator-authored Pod status only; it does not replace the dedicated Kind
+workload gate or establish source authentication, workload recovery, root
+cause, training admission or execution authority.
+
+
+### Recheck a transferred controller proof independently
+
+The proof producer publishes the SHA-256 of the 29-member proof manifest
+separately as a job output, not as a pin derived by the recipient from
+untrusted transferred bytes. The download acceptance job installs the pinned
+readonly preview for the exact CI commit/tree into a fresh location and
+executes the following offline verifier against the separately downloaded proof.
+
+For manual review, obtain the full commit, tree and manifest SHA-256 through
+an independently trusted channel. Use trusted reviewer CLIs from an
+independently verified installation of that same source revision; do not
+execute programs supplied inside the evidence.
+
+```bash
+python demo/go-endpoint/verify_controller_proof.py \
+  --proof /private/transferred/endpointslice-controller \
+  --manifest-sha256 "$EXPECTED_MANIFEST_SHA256" \
+  --expected-sha "$EXPECTED_GIT_COMMIT" \
+  --expected-tree "$EXPECTED_GIT_TREE" \
+  --native-cli /verified/preview/bin/sre-agent \
+  --rca-cli /verified/preview/.venv/bin/agentic-aiops
+```
+
+The verifier admits only the fixed inventory, checks the independently pinned
+manifest and each member, and copies the exact read bytes into a private
+staging directory. It compares Service and EndpointSlice administrator bytes
+to the native capture, checks the same fixture Pod and Node identities,
+readiness and chronological phases, and checks the synthetic GPU reference
+identity and window against the administrator evidence. It recomputes the
+native replay, baseline RCA and joint RCA for each phase and requires
+byte-for-byte matching outputs. The independently installed native binary
+can have a different build digest from the producer; the receipt reports
+both identities. The supplied reviewer CLIs and their installed source
+identity are in the caller's trust boundary (the CI installer checks the
+preview's independent archive/commit/tree pins).
+
+Success is **STRUCTURALLY_LINKED**; disagreement is exit 3 with no partial
+receipt. The result does not authenticate the controller, prove actual GPU
+assignment or kubelet observation, verify a real workload/production recovery,
+grant capacity or execution authority, or attest hosted CI. The synthetic
+GPU fixture remains synthetic even when the original EndpointSlice bytes were
+produced by a real disposable control plane.
+
+### Exercise the actual CCP producer against the disposable controller
+
+The older controller proof uses a constructed CCP wire fixture. For a stronger
+cross-repository check, the opt-in test below compiles the pinned CCP
+`internal/provider` package and an isolated Go test harness from this SRE
+tree. It invokes CCP's **production** ServiceAccount TLS reader, scoped GPU
+collector, and (in strict Unix mode) peer-checked PodResources v1 gRPC client. No CCP source or
+branch is changed: the test adds only a test file in a disposable detached
+worktree and removes that worktree after compilation.
+
+Run on Linux with the checksum-verified native Kubernetes tools above,
+an installed SRE readonly preview (independently pin its archive/commit/tree),
+Go matching CCP's toolchain, and a local CCP Git checkout with the expected
+commit available. For example, this candidate was designed for CCP commit
+`76b5eb7b49757fb24ff652ef60b4c8e7a5843dbf`, tree
+`32b5070f8c6296fa29158c37aaced4d2130acf3e`:
+
+```bash
+export SRE_KUBE_APISERVER_BIN=/verified/kube-apiserver
+export SRE_ETCD_BIN=/verified/etcd
+export SRE_KUBECTL_BIN=/verified/kubectl
+export SRE_KUBE_CONTROLLER_MANAGER_BIN=/verified/kube-controller-manager
+export SRE_ENDPOINT_ORACLE_NATIVE=/verified/preview/bin/sre-agent
+export SRE_ENDPOINT_CONTROLLER_RCA_CLI=/verified/preview/.venv/bin/agentic-aiops
+export SRE_CCP_REPO=/local/compute-control-panel
+export SRE_CCP_EXPECTED_SHA=76b5eb7b49757fb24ff652ef60b4c8e7a5843dbf
+export SRE_CCP_EXPECTED_TREE=32b5070f8c6296fa29158c37aaced4d2130acf3e
+export SRE_CCP_PODRESOURCES_MODE=unix-grpc
+# Optional: export only from a clean, independently pinned SRE checkout.
+export SRE_ENDPOINT_CONTROLLER_EXPECTED_SHA="$EXPECTED_SRE_COMMIT"
+export SRE_CCP_CONTROLLER_PROOF=/new/private/ccp-controller-proof
+python -m pytest -v tests/test_ccp_controller_live.py
+```
+
+The test starts only disposable loopback Kubernetes and private Unix-socket
+fixtures. Each of three phases (ready 2 → 0 → 2) holds one PodResources List
+open while the native SRE CLI captures controller-written EndpointSlices.
+The CCP timestamps are generated by the real collectors, not taken from the
+SRE archive. Metadata-only API audit records confirm exactly two GETs of
+the pinned Node and two namespace/Node-filtered Pod LISTs in each identity
+bracket. The operator's separate administrator reads verify Node and Pod
+revisions, Service bytes and historical EndpointSlice LIST bytes. The
+installed Python CLI must reproduce the original baseline unchanged and
+match one reported Pod, one plugin reference and one claim reference, while
+rejecting incorrect digest, producer and Node identity pins. A separate
+collection changes the real Node resourceVersion inside the List call and
+requires CCP to return `GPU_IDENTITY_CONFLICT` with no partial observation.
+
+The optional exported proof includes original wire archives, captures, audit
+projections, administrator objects, native replay and installed CLI results
+plus a digest manifest; credentials, private keys and raw audit logs are
+excluded. It is a cross-repository *fixture integration*, not a production
+CCP CLI demonstration: the test harness calls the production provider with
+the fixture process's actual UID rather than the CLI's root-only kubelet
+peer policy. The PodResources server, GPU commands and Pod status are
+synthetic. No physical GPU, real kubelet, workload, data-plane traffic,
+source authentication, root cause, capacity or execution authority is
+established. It does not satisfy the hosted CI or live Kind release gates.
+
+Strict `unix-grpc` is the default: socket errors are failures, never a
+silent downgrade. A restricted environment that denies AF_UNIX may instead
+explicitly select `SRE_CCP_PODRESOURCES_MODE=in-process-fixture`. It uses
+the same real TLS API client and scoped collector, but a normalized synthetic
+PodResources reader with the same handshake. Its proof sets
+`production_ccp_grpc_client=false` and `synthetic_in_process_reader=true`;
+it cannot pass or substitute for the strict gRPC transport gate.
+
+### Independently admit a CCP/controller transfer for the requested mode
+
+The new v2 CCP-controller fixture adds a time-stamped Node revision change
+between the two actual API read brackets in the conflict case and labels the
+mode in **all four** collector logs. The v2 proof has 43 members including
+its manifest; v1 historical transfers are not interchangeable.
+
+On a Linux host that permits Unix sockets, run the strict fixture command
+above with `SRE_CCP_PODRESOURCES_MODE=unix-grpc`. An unavailable AF_UNIX
+socket fails the test before starting the lab, with no proof produced.
+Run a fresh, separately verified installation of SRE for the reviewer.
+Obtain the SRE and CCP full commit/tree IDs and the manifest SHA-256 through
+an independently trusted channel. The reviewer executes only those external
+CLIs, not anything delivered inside the proof.
+
+```bash
+python demo/go-endpoint/verify_ccp_controller_proof.py \
+  --proof /private/transferred/ccp-controller-proof \
+  --manifest-sha256 "$EXPECTED_MANIFEST_SHA256" \
+  --expected-sre-sha "$EXPECTED_SRE_COMMIT" \
+  --expected-sre-tree "$EXPECTED_SRE_TREE" \
+  --expected-ccp-sha "$EXPECTED_CCP_COMMIT" \
+  --expected-ccp-tree "$EXPECTED_CCP_TREE" \
+  --native-cli /verified/reviewer/bin/sre-agent \
+  --rca-cli /verified/reviewer/.venv/bin/agentic-aiops
+```
+
+The reviewer checks the fixed 42-file inventory plus pinned manifest using
+bounded no-follow reads. It validates controller owner and Pod identities,
+API scope/order and UTC nanosecond windows, the Node conflict patch bracket,
+all mode declarations/logs and negative receipts. It independently runs
+9 native/Python replays and 12 wrong-pin cases against private staged bytes.
+A disagreement returns UNKNOWN, exit 3, no success receipt. The default
+requires `unix-grpc`; `--expected-mode in-process-fixture` explicitly admits
+the narrower fixture only and does not satisfy the strict gate.
+
+A result of `STRUCTURALLY_LINKED` denotes structural recheck of reported
+fixture evidence; even a strict-mode receipt has
+`grpc_transport_independently_verified=false`. It cannot authenticate the
+producer, attest transport execution from unsigned transferred bytes, prove
+a real kubelet or GPU, certify hosted CI or authorize production actions.
+An independently trusted Linux lab execution is still required for the
+strict transport gate.

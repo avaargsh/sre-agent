@@ -12,6 +12,45 @@ Evidence-first Agentic incident investigation and safe remediation, with a runna
 
 The current Go entrypoints accept original Alertmanager bytes, an operator-pinned cluster/namespace/deployment, and explicit read-only Kubernetes/Prometheus credentials. `plan-alert` produces an untrusted scoped candidate; `investigate-alert` collects a bounded v1 Evidence Bundle; `verify-alert-evidence` independently replays its structural linkage and returns `UNKNOWN` on mismatches. No part of this path approves an execution Permit or makes a production write.
 
+For a local webhook, the [alert admission preview](docs/alert-webhook-preview.md) can freeze exact notification and native plan bytes with optional pinned mutual TLS. It does not automatically start the investigation or grant authority.
+
+## Downloadable read-only preview (Linux/amd64 candidate)
+
+The Go contract job builds a commit-bound native binary and wheel, installs
+them from the archive outside the checkout, and publishes the preview only
+after synthetic replay succeeds. See [offline installation and verification](docs/readonly-preview.md).
+This is not a production release or proof of a live Kubernetes failure.
+
+## CCP scoped GPU capture (offline read-only preview)
+
+The Python reporting CLI can summarize an archived `compute-control-panel --observe-node-gpu` JSON response, using the `ccp.scoped-node-gpu-observation.v1` wire shape inspected at CCP #271 commit `6aa4785b8686edde79a3b9a1e5320205703b57fe`.
+
+```bash
+agentic-aiops render-ccp-gpu-capture ./gpu-capture.json \
+  --sha256 "$INDEPENDENT_CAPTURE_SHA256" --producer-sha "$EXPECTED_CCP_SHA" \
+  --node "$EXPECTED_NODE" --node-uid "$EXPECTED_NODE_UID" \
+  --namespace "$EXPECTED_NAMESPACE" --as-of "$EVALUATION_UTC"
+```
+
+Use independently recorded source/scope pins, not values copied from an untrusted archive. The evaluation clock is explicit for reproducible historical replay; samples must be ordered, fit within 30 seconds, and be no older than five minutes at that clock. The command bounds and validates exact input bytes, checks the reported build revision, compares UUID sets and total memory across NVML/SMI, validates positive kubelet references against the reported Pod scope, and emits aggregate observations (no raw device or Pod identifiers). Null metrics mean unsupported, not measured zero. Reference counts are not physical GPU counts; an empty reference list does not establish free capacity. Failures produce UNKNOWN/no report.
+
+The producer itself is unsigned and does not attest the local physical host. The summary is not a live observation, authenticated evidence, verified RCA, capacity/reservation authority, or execution authorization. This is a reporting-only bridge; do not attach it to automatic remediation or expose host-wide native metrics to other tenants. The tests use explicitly synthetic wire fixtures, not real GPU capture or a live CCP/SRE deployment.
+
+To co-display a GPU observation inside the existing **offline** Endpoint RCA:
+
+```bash
+agentic-aiops render-endpoint-capture ./endpoint-capture.json --format rca-json \
+  --ccp-gpu-capture ./gpu-capture.json \
+  --endpoint-sha256 "$INDEPENDENT_ENDPOINT_SHA256" \
+  --gpu-sha256 "$INDEPENDENT_GPU_SHA256" --gpu-producer-sha "$EXPECTED_CCP_SHA" \
+  --gpu-node "$EXPECTED_NODE" --gpu-node-uid "$EXPECTED_NODE_UID" \
+  --gpu-namespace "$EXPECTED_NAMESPACE" --gpu-as-of "$EVALUATION_UTC"
+```
+
+This opt-in operator-local path requires every independent pin, an exact reported namespace match, valid UTC capture intervals within five minutes of the same evaluation clock, and overlapping reported intervals. A rejected input produces exit 2 and no partial RCA. It adds only a separate `ccp_gpu_context` object (`sre.ccp-gpu-incident-context/v1`) to the unchanged RCA, including both archive digests. Optional local topology still uses its original validation. The Endpoint classification is still a reported claim, not native replay. Neither the common namespace label nor time overlap establishes same-cluster identity, Service-to-Node/Pod/GPU binding, causal evidence, business impact, recovery, or execution permission. GPU native observations are host-wide metrics, not tenant-attributed results. Do not distribute this report across tenant boundaries or feed it into an automatic action-authority path.
+
+The optional context includes an additional `reported_reference_chain` assessment. A positive `REPORTED_POD_REFERENCE_MATCH` requires the archived GET/LIST/GET read timeline to bind the response digests, reported EndpointSlice list resource version and scoped MOST_RECENT query. The EndpointSlice LIST interval must intersect the CCP **kubelet reference** interval (not merely the native GPU telemetry interval). Only controller-managed slices with matching Service controller owner UID, Pod targetRef namespace/name/UID (optional apiVersion omitted by the native controller, or explicitly core v1), and matching node name count toward a positive intersection with CCP's scoped Pod references. Matching Pods are deduplicated; plugin and claim reference counts are separate, not a device count. Missing identity, unbound or non-overlapping reads do not establish a positive match; explicit conflicting identity or ambiguous field aliases in the checked path are rejected. Raw individual Pod/device/claim identifiers are not emitted by this assessment. The result is agreement between two unsigned reports, not verification of same-cluster identity, SRE-side Node UID, actual Pod allocation, physical GPU mapping, tenant utilization, root cause or action authority. The existing RCA and authority flags remain unchanged.
+
 ## Five-minute offline Endpoint RCA demo
 
 From a local repository checkout with Python 3.11 or later:
@@ -131,6 +170,13 @@ smoke check. This is a separate CI step after the existing exact-tree
 verification; the exact-tree pytest artifact alone does not prove wheel
 installation success.
 
+## Fault catalog coverage audit
+
+The [17-case development fault catalog](docs/fault-catalog.md) distinguishes
+existing independent Oracle lab harnesses, signal-only capture, synthetic
+episodes, and planned cases. It audits source/dataset coverage without
+running a cluster or claiming live acceptance.
+
 ## Offline evaluation quickstart
 
 From the repository root, use Python 3.11 or later:
@@ -139,14 +185,22 @@ From the repository root, use Python 3.11 or later:
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install .
-agentic-aiops evaluate-scenarios benchmarks/scenarios/checkout-latency.json --metrics-only
+agentic-aiops evaluate-scenarios benchmarks/scenarios/checkout-latency.json
 ```
 
-This prints five metrics for one bundled, frozen scenario. Running the
-evaluator needs no cluster, model endpoint, Temporal service, or credentials.
-The scenario is a source-tree fixture, not part of the wheel; when running
-from another directory, pass its absolute path. The scores describe that
-fixture only, not live detection accuracy or permission to remediate.
+The full report shows counts alongside metrics for one frozen checkout-latency
+case. It reports one hypothesis marked supported, with no missing or invalid
+evidence references. The check does not establish that the referenced
+observation supports the claim. Read `unsupported_claim_rate`
+with `supported_claims`: a zero rate with zero claims means none were checked.
+The fixture declares `recovered: true`; this replay does not perform or verify
+a recovery. Use `--metrics-only` for consumers that already track the case
+and counts.
+
+Running the evaluator needs no cluster, model endpoint, Temporal service, or
+credentials. The case is a source-tree fixture, not part of the wheel; when
+running from another directory, pass its absolute path. These scores are not
+live detection accuracy or permission to remediate.
 
 To render its Python evidence bundle as a local Markdown RCA report:
 
@@ -215,6 +269,34 @@ native Kubernetes schema validator. Matching self-reported digests do not
 authenticate a source, validate the reported endpoint count or timestamps,
 prove a root cause, or authorize execution. The four authority flags remain
 false. See [Go Endpoint observation](docs/go-endpoint-oracle.md).
+
+### Native replay → printable RCA
+
+For an operator-selected archive with an independently retained SHA-256 and
+Service baseline, use the new single-command path (install the Python wheel
+and build the existing Go CLI first):
+
+```bash
+go build -o /tmp/sre-agent ./cmd/sre-agent
+agentic-aiops replay-endpoint-rca /secure/path/service-endpoints-capture.json \
+  --native-cli /tmp/sre-agent --sha256 "$REVIEWED_CAPTURE_SHA256" \
+  --namespace demo --service checkout --uid demo-service \
+  --expected-target-port 8080 --expected-selector app=checkout
+```
+
+Use `--format json` for the same structured RCA plus the native replay receipt
+and its SHA-256, or `--topology-snapshot /secure/path/topology.json` for
+separately supplied, **unverified** topology context. Replace the example
+target and baseline with independently selected values; do not derive them
+from the untrusted archive. Use only an operator-trusted, absolute local Go
+binary. This is an offline command; it freezes the pinned archive and runs
+native source replay before producing any report. A pin, target, native
+replay or receipt mismatch returns exit 2/UNKNOWN with no report. The
+successful receipt recomputes the observation only: source authenticity,
+root cause, recovery and execution permission are still not established.
+The Go workflow also exercises an installed wheel plus the exact built
+native CLI against the two **synthetic** Endpoint fixtures; this is not a
+live Kind fault acceptance.
 
 For a structured RCA projection of the same archive, use:
 

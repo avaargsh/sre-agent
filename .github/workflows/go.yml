@@ -16,6 +16,10 @@ jobs:
   go-contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      preview_sha256: ${{ steps.preview.outputs.archive_sha256 }}
+      preview_receipt_sha256: ${{ steps.preview.outputs.receipt_sha256 }}
+      controller_manifest_sha256: ${{ steps.controller.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
@@ -29,6 +33,272 @@ jobs:
           python scripts/verify_exact_tree.py \
             --repo . --expected-sha "${{ github.sha }}" \
             --scope go --out-dir "${{ runner.temp }}/sre-exact-go"
+      - name: Exercise local alert delivery dedup in separate native processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRE_ALERT_DELIVERY_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+            go test ./cmd/sre-agent -run '^TestAlertDeliveryDedup' -count=1 -v \
+            | tee "$RUNNER_TEMP/sre-exact-go/alert-delivery.log"
+      - name: Test mTLS alert admission with the exact native CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install 'pytest>=8.0' 'hatchling>=1.25'
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$RUNNER_TEMP/sre-alert-wheel" .
+          python -m venv "$RUNNER_TEMP/sre-alert-venv"
+          "$RUNNER_TEMP/sre-alert-venv/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/sre-alert-wheel/*.whl
+          SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
+          SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+            python -m pytest -v tests/test_alert_worker.py tests/test_alert_worker_concurrency.py tests/test_alert_status.py tests/test_alert_rca_binding.py tests/test_alert_resolution.py tests/test_alert_resolution_journal.py tests/test_alert_resolution_webhook.py tests/test_alert_resolution_lookup.py tests/test_alert_episode_index.py tests/test_alert_episode_proof.py tests/test_alert_topology_report.py tests/test_alert_change_timeline.py tests/test_alert_event_evidence.py tests/test_alert_event_supplement.py tests/test_alert_webhook.py tests/test_alert_webhook_native.py \
+              -k 'not real_alertmanager' | tee "$RUNNER_TEMP/sre-exact-go/alert-webhook.log"
+      - name: Recheck downloaded Endpoint proof with exact native Oracle (synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+          SRE_ENDPOINT_ORACLE_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
+          SRE_LOCAL_KIND_REPLAY=1 \
+            python -m pytest -v tests/test_endpoint_lab_oracle_recheck.py tests/test_local_kind_gate.py \
+              | tee "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
+          grep -F '::test_local_kind_review_transferred_endpoint PASSED' "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
+          grep -F '::test_real_native_dns_review PASSED' "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
+          SRE_ENDPOINT_EVENT_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+            python -m pytest -v tests/test_endpoint_event_witness.py \
+              | tee "$RUNNER_TEMP/sre-exact-go/endpoint-event-witness.log"
+      - name: Bind CrashLoop receipt to exact native replay bytes (synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SRE_CRASHLOOP_TEST_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent"
+          test -x "$SRE_CRASHLOOP_TEST_NATIVE"
+          log="$RUNNER_TEMP/sre-exact-go/crashloop-replay.log"
+          python -m pytest -v tests/test_pod_crashloop_oracle.py | tee "$log"
+          grep -F 'test_native_verification_and_receipt PASSED' "$log"
+          grep -F 'test_native_replay_binds_captured_report_bytes[True] PASSED' "$log"
+          grep -F 'test_native_replay_binds_captured_report_bytes[False] PASSED' "$log"
+      - name: Verify scoped scheduler report and captured receipt bytes (synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SRE_SCHEDULING_TEST_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent"
+          test -x "$SRE_SCHEDULING_TEST_NATIVE"
+          log="$RUNNER_TEMP/sre-exact-go/scheduling-replay.log"
+          python -m pytest -v tests/test_pod_scheduling_oracle.py | tee "$log"
+          grep -F 'test_native_replay_and_receipt PASSED' "$log"
+          grep -F 'test_replay_uses_captured_report_bytes[False] PASSED' "$log"
+          grep -F 'test_replay_uses_captured_report_bytes[True] PASSED' "$log"
+      - name: Fetch checksum-pinned real Prometheus and Alertmanager release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/sre-producers"
+          cd "$RUNNER_TEMP/sre-producers"
+          curl --fail --location --retry 3 --max-time 180 --output alertmanager-0.28.1.linux-amd64.tar.gz \
+            https://github.com/prometheus/alertmanager/releases/download/v0.28.1/alertmanager-0.28.1.linux-amd64.tar.gz
+          curl --fail --location --retry 3 --max-time 180 --output prometheus-3.5.0.linux-amd64.tar.gz \
+            https://github.com/prometheus/prometheus/releases/download/v3.5.0/prometheus-3.5.0.linux-amd64.tar.gz
+          printf '%s  %s\n' \
+            5ac7ab5e4b8ee5ce4d8fb0988f9cb275efcc3f181b4b408179fafee121693311 alertmanager-0.28.1.linux-amd64.tar.gz \
+            e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a prometheus-3.5.0.linux-amd64.tar.gz \
+            | sha256sum -c -
+          tar -xzf alertmanager-0.28.1.linux-amd64.tar.gz alertmanager-0.28.1.linux-amd64/alertmanager
+          tar -xzf prometheus-3.5.0.linux-amd64.tar.gz prometheus-3.5.0.linux-amd64/prometheus
+      - name: Real scrape fault, Prometheus rule, Alertmanager mTLS webhook, worker RCA and recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent" \
+          SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
+          SRE_ALERTMANAGER_BIN="$RUNNER_TEMP/sre-producers/alertmanager-0.28.1.linux-amd64/alertmanager" \
+          SRE_PROMETHEUS_BIN="$RUNNER_TEMP/sre-producers/prometheus-3.5.0.linux-amd64/prometheus" \
+          SRE_ALERT_REAL_PROOF="$RUNNER_TEMP/sre-real-producer-proof" \
+          SRE_ALERT_RESOLUTION_PROOF_ROOT="$RUNNER_TEMP/sre-resolution-proof" \
+          SRE_ALERT_EPISODE_PROOF_ROOT="$RUNNER_TEMP/sre-episode-proof" \
+            python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and fixture' \
+              | tee "$RUNNER_TEMP/sre-exact-go/alertmanager-producer.log"
+          test -f "$RUNNER_TEMP/sre-real-producer-proof/manifest.json"
+          python demo/go-observe/verify_real_producer_proof.py \
+            --proof "$RUNNER_TEMP/sre-real-producer-proof" \
+            --native-cli "$RUNNER_TEMP/sre-exact-go/sre-agent" \
+            --expected-sha "${{ github.sha }}" | tee "$RUNNER_TEMP/sre-exact-go/real-producer-review.log"
+      - name: Upload real producer lab evidence (local scrape target; Kubernetes fixture)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-real-producer-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/sre-real-producer-proof/
+            ${{ runner.temp }}/sre-exact-go/sre-agent
+          if-no-files-found: error
+      - name: Fetch checksum-pinned native Kubernetes control-plane lab binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/sre-kube-lab"
+          cd "$RUNNER_TEMP/sre-kube-lab"
+          for bin in kube-apiserver kubectl kube-controller-manager; do
+            curl --fail --location --retry 3 --max-time 180 --output "$bin" "https://dl.k8s.io/release/v1.34.1/bin/linux/amd64/$bin"
+          done
+          curl --fail --location --retry 3 --max-time 180 --output etcd-v3.6.4-linux-amd64.tar.gz \
+            https://github.com/etcd-io/etcd/releases/download/v3.6.4/etcd-v3.6.4-linux-amd64.tar.gz
+          printf '%s  %s\n' \
+            a170577ea20f8c37a522114a259c36ec4ed397482d8f282c265248dedf2216c3 kube-apiserver \
+            7721f265e18709862655affba5343e85e1980639395d5754473dafaadcaa69e3 kubectl \
+            91b7aa8c599f93515f347d3ee7fb12229a40db0ca02da3e7c5dc96fbca3ad2f3 kube-controller-manager \
+            4d5f3101daa534e45ccaf3eec8d21c19b7222db377bcfd5e5a9144155238c105 etcd-v3.6.4-linux-amd64.tar.gz \
+            | sha256sum -c -
+          chmod 700 kube-apiserver kubectl kube-controller-manager
+          tar -xzf etcd-v3.6.4-linux-amd64.tar.gz etcd-v3.6.4-linux-amd64/etcd
+      - name: Native Kubernetes HTTPS and RBAC with real alert producers (workload fixtures, no kubelet)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/sre-kube-proof"
+          export SRE_ALERT_WEBHOOK_CLI="$RUNNER_TEMP/sre-exact-go/sre-agent"
+          export SRE_ALERT_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops"
+          export SRE_ALERTMANAGER_BIN="$RUNNER_TEMP/sre-producers/alertmanager-0.28.1.linux-amd64/alertmanager"
+          export SRE_PROMETHEUS_BIN="$RUNNER_TEMP/sre-producers/prometheus-3.5.0.linux-amd64/prometheus"
+          export SRE_KUBE_APISERVER_BIN="$RUNNER_TEMP/sre-kube-lab/kube-apiserver"
+          export SRE_ETCD_BIN="$RUNNER_TEMP/sre-kube-lab/etcd-v3.6.4-linux-amd64/etcd"
+          export SRE_KUBECTL_BIN="$RUNNER_TEMP/sre-kube-lab/kubectl"
+          export SRE_ALERT_KUBE_PROOF_ROOT="$RUNNER_TEMP/sre-kube-proof"
+          export SRE_ALERT_RESOLUTION_PROOF_ROOT="$RUNNER_TEMP/sre-resolution-proof"
+          export SRE_ALERT_EPISODE_PROOF_ROOT="$RUNNER_TEMP/sre-episode-proof"
+          export SRE_ALERT_OWNERSHIP_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/ownership"
+          export SRE_ALERT_SERVICE_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/service"
+          export SRE_ALERT_TOPOLOGY_REPORT="$SRE_ALERT_KUBE_PROOF_ROOT/topology-report.json"
+          export SRE_ALERT_WORKER_TOPOLOGY_PROOF="$SRE_ALERT_KUBE_PROOF_ROOT/worker-v4"
+          export SRE_ALERT_EVENT_SUPPLEMENT_PROOF="$RUNNER_TEMP/sre-event-supplement-proof"
+          SRE_ENDPOINT_EVENT_NATIVE="$SRE_ALERT_WEBHOOK_CLI" \
+            python -m pytest -v tests/test_endpoint_event_witness.py -k control_plane_authored \
+              | tee "$RUNNER_TEMP/sre-exact-go/endpoint-event-control-plane.log"
+          python -m pytest -v tests/test_alert_webhook_native.py -k 'real_alertmanager and not fixture' \
+            | tee "$RUNNER_TEMP/sre-exact-go/kube-producer.log"
+          for scenario in scale-zero readiness; do
+            python demo/go-observe/verify_real_producer_proof.py \
+              --proof "$SRE_ALERT_KUBE_PROOF_ROOT/$scenario" --native-cli "$SRE_ALERT_WEBHOOK_CLI" \
+              --expected-sha "${{ github.sha }}"
+          done | tee "$RUNNER_TEMP/sre-exact-go/kube-producer-review.log"
+          python demo/go-observe/verify_alert_ownership_proof.py \
+            --parent "$SRE_ALERT_KUBE_PROOF_ROOT/readiness" --proof "$SRE_ALERT_OWNERSHIP_PROOF" \
+            --native-cli "$SRE_ALERT_WEBHOOK_CLI" --expected-sha "${{ github.sha }}" \
+            | tee "$RUNNER_TEMP/sre-exact-go/kube-ownership-review.log"
+          python demo/go-observe/verify_alert_service_proof.py \
+            --parent "$SRE_ALERT_KUBE_PROOF_ROOT/readiness" --ownership "$SRE_ALERT_OWNERSHIP_PROOF" \
+            --proof "$SRE_ALERT_SERVICE_PROOF" --native-cli "$SRE_ALERT_WEBHOOK_CLI" --expected-sha "${{ github.sha }}" \
+            | tee "$RUNNER_TEMP/sre-exact-go/kube-service-review.log"
+          test -s "$SRE_ALERT_TOPOLOGY_REPORT"
+          results=("$SRE_ALERT_WORKER_TOPOLOGY_PROOF"/delivery-*)
+          test "${#results[@]}" -eq 1
+          service_uid="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["service_uid"])' "$SRE_ALERT_SERVICE_PROOF/manifest.json")"
+          python demo/go-observe/render_alert_topology_report.py \
+            --worker-result "${results[0]}" --native-cli "$SRE_ALERT_WEBHOOK_CLI" \
+            --cluster lab-a --namespace golden-demo --deployment checkout-api \
+            --expected-query 'max(up{job="checkout-lab"})' --service checkout-api \
+            --service-uid "$service_uid" --expected-target-port 8080 --expected-selector app=checkout-api \
+            > "$RUNNER_TEMP/sre-exact-go/worker-topology-review.json"
+          cmp "$RUNNER_TEMP/sre-exact-go/worker-topology-review.json" "${results[0]}/topology-report.json"
+          for i in 0 1; do
+            cmp "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/events/pod-$i.raw.json" "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/admin/pod-$i.raw.json"
+          done
+          event_pin="$(cat "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/pins.sha256")"
+          python demo/go-observe/render_alert_event_report.py \
+            --worker-result "${results[0]}" --native-cli "$SRE_ALERT_WEBHOOK_CLI" \
+            --cluster lab-a --namespace golden-demo --deployment checkout-api \
+            --expected-query 'max(up{job="checkout-lab"})' --service checkout-api \
+            --service-uid "$service_uid" --expected-target-port 8080 --expected-selector app=checkout-api \
+            --event-dir "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/events" \
+            --event-pins "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/pins.json" --event-pins-sha256 "$event_pin" \
+            > "$RUNNER_TEMP/sre-exact-go/event-supplement-review.json"
+          cmp "$RUNNER_TEMP/sre-exact-go/event-supplement-review.json" "$SRE_ALERT_EVENT_SUPPLEMENT_PROOF/supplement.json"
+      - name: Real EndpointSlice controller reconciliation (operator-authored Pod status)
+        id: controller
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SRE_KUBE_APISERVER_BIN="$RUNNER_TEMP/sre-kube-lab/kube-apiserver"
+          export SRE_ETCD_BIN="$RUNNER_TEMP/sre-kube-lab/etcd-v3.6.4-linux-amd64/etcd"
+          export SRE_KUBECTL_BIN="$RUNNER_TEMP/sre-kube-lab/kubectl"
+          export SRE_KUBE_CONTROLLER_MANAGER_BIN="$RUNNER_TEMP/sre-kube-lab/kube-controller-manager"
+          export SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent"
+          export SRE_ENDPOINT_CONTROLLER_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops"
+          export SRE_ENDPOINT_CONTROLLER_EXPECTED_SHA="${{ github.sha }}"
+          export SRE_ENDPOINT_CONTROLLER_PROOF="$RUNNER_TEMP/sre-kube-proof/endpointslice-controller"
+          python -m pytest -v tests/test_controller_proof_review.py tests/test_endpoint_controller_live.py
+          test -s "$SRE_ENDPOINT_CONTROLLER_PROOF/manifest.json"
+          printf 'manifest_sha256=%s\n' "$(sha256sum "$SRE_ENDPOINT_CONTROLLER_PROOF/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload scoped Event API fixture proof (not kubelet-generated events)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-event-supplement-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-event-supplement-proof/
+          if-no-files-found: error
+      - name: Upload native control-plane proof (not running workload evidence)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-control-plane-producer-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-kube-proof/
+          if-no-files-found: error
+      - name: Upload resolved producer journal (notification association, not recovery authority)
+        run: |
+          set -euo pipefail
+          for scenario in fixture scale-zero readiness; do
+            test -d "$RUNNER_TEMP/sre-resolution-proof/$scenario"
+            test "$(find "$RUNNER_TEMP/sre-resolution-proof/$scenario" -mindepth 2 -maxdepth 2 -name receipt.json -type f | wc -l)" -eq 1
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-resolution-producer-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-resolution-proof/
+          if-no-files-found: error
+      - name: Replay indexed episode proof against resolved journal for all producer scenarios
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for scenario in fixture scale-zero readiness; do
+            records=("$RUNNER_TEMP/sre-resolution-proof/$scenario"/resolution-*)
+            test "${#records[@]}" -eq 1
+            python demo/go-observe/verify_alert_episode_proof.py \
+              --episode-proof "$RUNNER_TEMP/sre-episode-proof/$scenario" \
+              --resolution-record "${records[0]}" \
+              --native-cli "$RUNNER_TEMP/sre-exact-go/sre-agent" \
+              --cluster lab-a --namespace golden-demo --deployment checkout-api
+          done | tee "$RUNNER_TEMP/sre-exact-go/episode-producer-review.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-episode-producer-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-episode-proof/
+          if-no-files-found: error
+      - name: Build and install smoke-test Linux amd64 readonly preview
+        id: preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install 'hatchling>=1.25'
+          python -m pytest -v tests/test_readonly_preview.py tests/test_readonly_preview_v3.py tests/test_readonly_preview_smoke.py tests/test_readonly_preview_install.py
+          python scripts/readonly_preview.py build \
+            --repo . --expected-sha "${{ github.sha }}" \
+            --out "$RUNNER_TEMP/sre-readonly-preview" | tee "$RUNNER_TEMP/sre-exact-go/readonly-preview.log"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, json, os, re
+          from pathlib import Path
+          raw = (Path(os.environ["RUNNER_TEMP"]) / "sre-readonly-preview/verification.json").read_bytes()
+          receipt = json.loads(raw)
+          assert receipt["source_commit"] == os.environ["GITHUB_SHA"]
+          assert receipt["schema_version"] == "sre.readonly-preview-smoke/v5"
+          assert receipt["status"] == "PASS" and receipt["production_eligible"] is False
+          pin = receipt["archive_sha256"]
+          assert re.fullmatch(r"[0-9a-f]{64}", pin)
+          print("archive_sha256=" + pin)
+          print("receipt_sha256=" + hashlib.sha256(raw).hexdigest())
+          PY
+      - name: Upload tested readonly preview (synthetic only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-readonly-preview-${{ github.sha }}-linux-amd64
+          path: "${{ runner.temp }}/sre-readonly-preview/"
+          if-no-files-found: error
       - name: Upload exact-commit Go proof
         if: always()
         uses: actions/upload-artifact@v4
@@ -38,3 +308,99 @@ jobs:
             ${{ runner.temp }}/sre-exact-go/manifest.json
             ${{ runner.temp }}/sre-exact-go/*.log
           if-no-files-found: warn
+
+  preview-artifact-recheck:
+    needs: go-contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sre-readonly-preview-${{ github.sha }}-linux-amd64
+          path: "${{ runner.temp }}/downloaded-preview"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sre-control-plane-producer-proof-${{ github.sha }}
+          path: "${{ runner.temp }}/downloaded-control-plane"
+      - name: Verify and install downloaded archive with upstream pins and fresh offline smoke
+        shell: bash
+        env:
+          ARCHIVE_PIN: ${{ needs.go-contracts.outputs.preview_sha256 }}
+          RECEIPT_PIN: ${{ needs.go-contracts.outputs.preview_receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "downloaded-preview"
+          sha = os.environ["GITHUB_SHA"]
+          pin, receipt_pin = os.environ["ARCHIVE_PIN"], os.environ["RECEIPT_PIN"]
+          assert all(re.fullmatch(r"[0-9a-f]{64}", p) for p in (pin, receipt_pin))
+          name = f"sre-agent-readonly-preview-{sha[:12]}-linux-amd64.tar.gz"
+          assert set(p.name for p in root.iterdir()) == {name, name + ".sha256", "verification.json"}
+          assert all(p.is_file() and not p.is_symlink() for p in root.iterdir())
+          raw = (root / "verification.json").read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == receipt_pin
+          receipt = json.loads(raw)
+          assert receipt["archive"] == name and receipt["archive_sha256"] == pin
+          assert receipt["source_commit"] == sha and receipt["schema_version"] == "sre.readonly-preview-smoke/v5"
+          assert receipt["status"] == "PASS" and receipt["production_eligible"] is False
+          assert (root / (name + ".sha256")).read_bytes() == (pin + "  " + name + "\n").encode("ascii")
+          PY
+          archive="$RUNNER_TEMP/downloaded-preview/sre-agent-readonly-preview-${GITHUB_SHA:0:12}-linux-amd64.tar.gz"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tree="$(git rev-parse HEAD^{tree})"
+          python scripts/readonly_preview.py install --archive "$archive" --sha256 "$ARCHIVE_PIN" \
+            --expected-sha "$GITHUB_SHA" --expected-tree "$tree" --dest "$RUNNER_TEMP/installed-preview" \
+            > "$RUNNER_TEMP/preview-install-review.json"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          receipt = json.loads((root / "downloaded-preview/verification.json").read_bytes())
+          installation = json.loads((root / "preview-install-review.json").read_bytes())
+          stored = json.loads((root / "installed-preview/installation.json").read_bytes())
+          assert installation == stored and installation["status"] == "INSTALLED"
+          assert installation["archive_schema_version"] == "sre.readonly-preview/v5"
+          assert all(installation[key] is False for key in ("source_authenticated", "root_cause_verified",
+                     "recovery_verified", "execution_authorized", "production_eligible"))
+          replay = {**{key: installation[key] for key in ("source_commit", "source_tree", "archive_sha256")},
+                    **installation["smoke"]}
+          receipt.pop("schema_version")
+          receipt.pop("archive")
+          assert json.dumps(replay, sort_keys=True) == json.dumps(receipt, sort_keys=True), "download smoke mismatch"
+          (root / "preview-download-review.json").write_text(json.dumps(replay, indent=2) + "\n")
+          PY
+      - name: Recompute downloaded controller proof using independently installed CLIs
+        shell: bash
+        env:
+          MANIFEST_PIN: ${{ needs.go-contracts.outputs.controller_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python demo/go-endpoint/verify_controller_proof.py \
+            --proof "$RUNNER_TEMP/downloaded-control-plane/endpointslice-controller" \
+            --manifest-sha256 "$MANIFEST_PIN" --expected-sha "$GITHUB_SHA" \
+            --expected-tree "$(git rev-parse HEAD^{tree})" \
+            --native-cli "$RUNNER_TEMP/installed-preview/bin/sre-agent" \
+            --rca-cli "$RUNNER_TEMP/installed-preview/.venv/bin/agentic-aiops" \
+            > "$RUNNER_TEMP/controller-download-review.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-controller-download-review-${{ github.sha }}
+          path: "${{ runner.temp }}/controller-download-review.json"
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-readonly-preview-download-review-${{ github.sha }}
+          path: "${{ runner.temp }}/preview-download-review.json"
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-readonly-preview-install-review-${{ github.sha }}
+          path: "${{ runner.temp }}/preview-install-review.json"
+          if-no-files-found: error

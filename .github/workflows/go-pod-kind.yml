@@ -24,13 +24,15 @@ permissions:
 jobs:
   pod-diagnosis:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Validate acceptance script syntax
         run: |
           bash -n demo/go-observe/pod-kind.sh
           bash -n demo/go-observe/pod-events-kind.sh
+          bash -n demo/go-observe/pod-crashloop-kind.sh
+          bash -n demo/go-observe/pod-scheduling-kind.sh
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -47,3 +49,43 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.sha }}
         run: bash demo/go-observe/pod-events-kind.sh
+      - name: Same-Pod controlled CrashLoop and independent recovery Oracle
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          PROOF_DIR: ${{ runner.temp }}/sre-crashloop-proof
+        run: bash demo/go-observe/pod-crashloop-kind.sh
+      - name: Retain controlled CrashLoop original evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-crashloop-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-crashloop-proof/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: CPU scheduling failure and corrected replacement binding
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          PROOF_DIR: ${{ runner.temp }}/sre-scheduling-proof
+        run: bash demo/go-observe/pod-scheduling-kind.sh
+      - name: Retain original scheduler evidence (not workload recovery)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-scheduling-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-scheduling-proof/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Missing PVC and same-Pod corrected scheduling
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          PROOF_DIR: ${{ runner.temp }}/sre-pvc-proof
+          SCHEDULING_LAB_SCENARIO: missing-pvc
+        run: bash demo/go-observe/pod-scheduling-kind.sh
+      - name: Retain missing PVC evidence (not mount or workload recovery)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sre-pvc-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/sre-pvc-proof/
+          if-no-files-found: warn
+          retention-days: 14

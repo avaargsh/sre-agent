@@ -5,6 +5,7 @@ import (
  "fmt"
  "io"
  "os"
+ "path/filepath"
  "strings"
  "time"
 
@@ -29,6 +30,7 @@ func investigateAlert(args []string,stdout,stderr io.Writer)int {
  prom:=flags.String("prometheus","","operator-provided Prometheus URL")
  query:=flags.String("query","","operator-approved instant-vector PromQL")
  output:=flags.String("out","","new Evidence Bundle path or - for stdout")
+ dedupDir:=flags.String("dedup-dir","","private local directory for exact-delivery deduplication (instead of --out)")
  tokenPath:=flags.String("kube-token-file","","read-only Kubernetes ServiceAccount bearer token file")
  caPath:=flags.String("ca-file","","optional CA PEM")
  timeout:=flags.Duration("timeout",15*time.Second,"bounded overall observation deadline")
@@ -36,15 +38,15 @@ func investigateAlert(args []string,stdout,stderr io.Writer)int {
  if err:=flags.Parse(args);err!=nil{return 2}
  if len(flags.Args())!=0||*rawPath==""||*rawPath=="-"||*planPath==""||*planPath=="-"||
   *cluster==""||*namespace==""||*deployment==""||*kube==""||*prom==""||
-  *query==""||strings.TrimSpace(*query)==""||*output==""||
+  *query==""||strings.TrimSpace(*query)==""||(*output=="")==(*dedupDir=="")||
   *timeout<=0||*timeout>60*time.Second||*maxAge<=0||*maxAge>10*time.Minute{
-  fmt.Fprintln(stderr,"usage: sre-agent investigate-alert --alert-file FILE --plan PLAN --cluster ID --namespace NS --deployment NAME --kube-api URL --prometheus URL --query PROMQL --out NEW_FILE|- [--ca-file CA --kube-token-file TOKEN]")
+  fmt.Fprintln(stderr,"usage: sre-agent investigate-alert --alert-file FILE --plan PLAN --cluster ID --namespace NS --deployment NAME --kube-api URL --prometheus URL --query PROMQL (--out NEW_FILE|- | --dedup-dir PRIVATE_DIR) [--ca-file CA --kube-token-file TOKEN]")
   return 2
  }
  // Avoid an unnecessary second snapshot if this exact output already exists.
  // This is only a fast-path; investigate still requires atomic O_EXCL and does
  // not promise durable exactly-once operation or cross-host deduplication.
- if *output!="-" {
+ if *output!="" && *output!="-" {
   if _,err:=os.Lstat(*output);err==nil{
    fmt.Fprintln(stderr,"cannot overwrite an existing evidence artifact")
    return 1
@@ -66,10 +68,26 @@ func investigateAlert(args []string,stdout,stderr io.Writer)int {
   "--kube-api",*kube,"--prometheus",*prom,
   "--namespace",*namespace,"--deployment",*deployment,
   "--incident-id",plan.IncidentID,"--summary",plan.Summary,
-  "--severity",plan.Severity,"--query",*query,"--out",*output,
+  "--severity",plan.Severity,"--query",*query,
   "--timeout",timeout.String(),"--max-metric-age",maxAge.String(),
+ }
+ if *dedupDir!="" {
+  // The offline v1 verifier records a whole-second freshness budget.
+  if len(*query)>512 || *maxAge<time.Second || *maxAge%time.Second!=0 {
+   fmt.Fprintln(stderr,"invalid dedup profile: bounded query and whole-second metric age required")
+   return 2
+  }
+  // Key relative credentials by their absolute configured paths; never hash
+  // or persist the bearer token or CA material itself.
+  for _,item:=range []struct{flag,path string}{{"--kube-token-file",*tokenPath},{"--ca-file",*caPath}} {
+   if item.path=="" {continue}
+   absolute,err:=filepath.Abs(item.path)
+   if err!=nil {return alertEvidenceUnknown(stderr,"invalid dedup credential path")}
+   forwarded=append(forwarded,item.flag,absolute)
+  }
+  return investigateAlertDelivery(*dedupDir,original,frozen,plan,forwarded,*query,stdout,stderr)
  }
  if *tokenPath!="" {forwarded=append(forwarded,"--kube-token-file",*tokenPath)}
  if *caPath!="" {forwarded=append(forwarded,"--ca-file",*caPath)}
- return investigate(forwarded,stdout,stderr)
+ return investigate(append(forwarded,"--out",*output),stdout,stderr)
 }

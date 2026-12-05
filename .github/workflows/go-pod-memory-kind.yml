@@ -1,0 +1,105 @@
+name: go-pod-memory-kind
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'demo/go-observe/pod-crashloop*'
+      - 'demo/go-observe/pod-memory*'
+      - 'tests/test_pod_memory_oracle.py'
+      - 'tests/test_pod_crashloop_oracle.py'
+      - 'tests/test_lab_receipt_pin_workflows.py'
+      - 'cmd/sre-agent/**'
+      - 'internal/**'
+      - 'go.mod'
+      - '.github/workflows/go-pod-memory-kind.yml'
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  memory-lab:
+    outputs:
+      receipt_sha256: ${{ steps.pin.outputs.receipt_sha256 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Native synthetic regression and bounded local process
+        run: |
+          bash -n demo/go-observe/pod-crashloop-kind.sh
+          python -m pip install pytest
+          go build -o "$RUNNER_TEMP/memory-native" ./cmd/sre-agent
+          SRE_MEMORY_TEST_NATIVE="$RUNNER_TEMP/memory-native" SRE_CRASHLOOP_TEST_NATIVE="$RUNNER_TEMP/memory-native" python -m pytest -q tests/test_pod_memory_oracle.py tests/test_pod_crashloop_oracle.py tests/test_lab_receipt_pin_workflows.py
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: sre-pod-memory
+      - name: Bounded same-Pod memory limit failure and recovery
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          PROOF_DIR: ${{ runner.temp }}/memory-proof
+          POD_LIFECYCLE_SCENARIO: memory-limit
+        run: bash demo/go-observe/pod-crashloop-kind.sh
+      - name: Pin completed lab receipt
+        id: pin
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/memory-proof/receipt.json"
+          test -f "$receipt" && test ! -L "$receipt"
+          pin=$(sha256sum "$receipt" | cut -d ' ' -f1)
+          [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          printf 'receipt_sha256=%s\n' "$pin" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sre-memory-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/memory-proof/
+          if-no-files-found: error
+          retention-days: 14
+  artifact-roundtrip:
+    needs: memory-lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: sre-memory-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/memory-proof
+      - name: Verify downloaded receipt against producer pin
+        env:
+          RECEIPT_PIN: ${{ needs.memory-lab.outputs.receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/memory-proof/receipt.json"
+          test -f "$receipt" && test ! -L "$receipt"
+          [[ "$RECEIPT_PIN" =~ ^[0-9a-f]{64}$ ]]
+          test "$(sha256sum "$receipt" | cut -d ' ' -f1)" = "$RECEIPT_PIN"
+      - name: Replay downloaded original evidence against exact checkout
+        env:
+          RECEIPT_PIN: ${{ needs.memory-lab.outputs.receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          uid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target"]["UID"])' "$RUNNER_TEMP/memory-proof/receipt.json")
+          go build -o "$RUNNER_TEMP/memory-native" ./cmd/sre-agent
+          python3 demo/go-observe/pod-crashloop-oracle.py verify --scenario memory-limit --directory "$RUNNER_TEMP/memory-proof" --uid "$uid" --expected-sha "${{ github.sha }}" --native "$RUNNER_TEMP/memory-native" > "$RUNNER_TEMP/memory-review.json"
+          cmp "$RUNNER_TEMP/memory-proof/receipt.json" "$RUNNER_TEMP/memory-review.json"
+          test "$(sha256sum "$RUNNER_TEMP/memory-review.json" | cut -d ' ' -f1)" = "$RECEIPT_PIN"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sre-memory-review-${{ github.sha }}
+          path: ${{ runner.temp }}/memory-review.json
+          if-no-files-found: error

@@ -1,0 +1,438 @@
+{
+  "schema_version": "sre.fault-catalog/v1",
+  "target_count": 17,
+  "cases": [
+    {
+      "id": "service-targetport-misroute",
+      "title": "Service targetPort mismatch",
+      "mechanism": "Wrong Service targetPort while backend remains healthy.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-oracle-kind.yml",
+        "scripts": [
+          "demo/go-oracle/run-kind.sh"
+        ],
+        "markers": [
+          "evaluate \"$FAULT\" fault-001 SERVICE_TARGETPORT_MISROUTED",
+          "MATCHED_INJECTED_FAULT",
+          "probe \"$FAULT\" after"
+        ],
+        "native_commands": [
+          "diagnose-service",
+          "evaluate-oracle"
+        ],
+        "recovery_scope": "before_during_after"
+      },
+      "dataset": null,
+      "next_gate": "Run exact disposable Kind workflow; independently replay original Service and HTTP probe phases."
+    },
+    {
+      "id": "service-selector-mismatch",
+      "title": "Service selector mismatch",
+      "mechanism": "Wrong Service selector excludes the healthy workload.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-oracle-kind.yml",
+        "scripts": [
+          "demo/go-oracle/run-kind.sh"
+        ],
+        "markers": [
+          "evaluate \"$SELECTOR\" selector-001 SERVICE_SELECTOR_MISMATCH",
+          "MATCHED_INJECTED_FAULT",
+          "probe \"$SELECTOR\" after"
+        ],
+        "native_commands": [
+          "diagnose-service",
+          "evaluate-oracle"
+        ],
+        "recovery_scope": "before_during_after"
+      },
+      "dataset": null,
+      "next_gate": "Run exact disposable Kind workflow; inspect healthy backend and independently replay the selector fault and recovery."
+    },
+    {
+      "id": "deployment-scale-zero",
+      "title": "Deployment scaled to zero",
+      "mechanism": "No checkout replicas remain; no ready Service endpoints.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-endpoint-kind.yml",
+        "scripts": [
+          "demo/go-endpoint/run-kind.sh"
+        ],
+        "markers": [
+          "judge \"$FAULT\" endpoint-fault-001",
+          "wait_zero_pods \"$FAULT/zero-pods.json\"",
+          "MATCHED_INJECTED_OUTAGE"
+        ],
+        "native_commands": [
+          "capture-service-endpoints",
+          "diagnose-endpoints",
+          "evaluate-endpoints"
+        ],
+        "recovery_scope": "before_during_after"
+      },
+      "dataset": null,
+      "next_gate": "Run exact Kind workflow and verify zero-Pod witness, independent probe recovery and downloaded RCA."
+    },
+    {
+      "id": "readiness-sentinel",
+      "title": "Readiness probe blocked",
+      "mechanism": "Stable running replicas remain healthy directly but leave the Service endpoint set.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-endpoint-kind.yml",
+        "scripts": [
+          "demo/go-endpoint/run-kind.sh"
+        ],
+        "markers": [
+          "judge \"$READINESS\" endpoint-readiness-001",
+          "capture_readiness_events during",
+          "readiness_witness.py verify",
+          "MATCHED_INJECTED_OUTAGE"
+        ],
+        "native_commands": [
+          "capture-service-endpoints",
+          "diagnose-endpoints",
+          "evaluate-endpoints"
+        ],
+        "recovery_scope": "before_during_after"
+      },
+      "dataset": null,
+      "next_gate": "Run real kubelet and dataplane; verify stable Pod IDs, readiness Event change, independent Oracle and downloaded receipt."
+    },
+    {
+      "id": "client-dns-resolver",
+      "title": "Client DNS resolver misconfiguration",
+      "mechanism": "Client-specific invalid nameserver with direct Service IP still reachable.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-dns-kind.yml",
+        "scripts": [
+          "demo/go-dns/run-kind.sh"
+        ],
+        "markers": [
+          "dnsPolicy: None",
+          "admin-dns-good.log",
+          "admin-dns-bad.log",
+          "MATCHED_ISOLATED_DNS_FAULT"
+        ],
+        "native_commands": [
+          "diagnose-dns",
+          "evaluate-dns"
+        ],
+        "recovery_scope": "paired_healthy_control_only"
+      },
+      "dataset": null,
+      "next_gate": "Run exact Kind DNS experiment; check real FQDN failure/direct-IP success. Same-client recovery is a separate gap."
+    },
+    {
+      "id": "networkpolicy-egress-deny",
+      "title": "NetworkPolicy egress denial",
+      "mechanism": "Calico enforces DNS-only egress from the client while backend endpoints remain ready.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-networkpolicy-calico-kind.yml",
+        "scripts": [
+          "demo/go-networkpolicy/run-kind.sh"
+        ],
+        "markers": [
+          "make_probe_pod before",
+          "make_probe_pod during",
+          "make_probe_pod after",
+          "MATCHED_LAB_NETWORK_POLICY_DENIAL"
+        ],
+        "native_commands": [
+          "diagnose-dns",
+          "evaluate-networkpolicy"
+        ],
+        "recovery_scope": "before_during_after"
+      },
+      "dataset": null,
+      "next_gate": "Run actual policy-enforcing Calico workflow; verify independent before/during/after original probe evidence."
+    },
+    {
+      "id": "pod-crashloop",
+      "title": "Container CrashLoopBackOff",
+      "mechanism": "A deliberately failing container process repeatedly exits.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-kind.sh",
+          "demo/go-observe/pod-events-kind.sh",
+          "demo/go-observe/pod-crashloop-kind.sh"
+        ],
+        "markers": [
+          "CrashLoopBackOff",
+          "verify-pod-report",
+          "BackOff",
+          "verify-events-report",
+          "capture_phase before",
+          "capture_phase during",
+          "capture_phase after",
+          "MATCHED_CONTROLLED_CRASHLOOP_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report",
+          "capture-events",
+          "verify-events-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-crashloop-oracle.py",
+        "fixture": "demo/go-observe/pod-crashloop-fixtures.yaml"
+      },
+      "dataset": null,
+      "next_gate": "Run exact Kind workflow; independently replay stable Pod UID, exit 42, kubelet BackOff, failed in-Pod HTTP probe and recovered app, retaining original artifacts."
+    },
+    {
+      "id": "image-registry-auth",
+      "title": "Image registry authentication failure",
+      "mechanism": "Image pull rejected for authentication, rather than generic image absence.",
+      "coverage": "synthetic",
+      "lab": null,
+      "dataset": {
+        "kind": "paired_holdout",
+        "family": "holdout-image-pull-auth"
+      },
+      "next_gate": "Build isolated image-registry authorization fault and independent image-pull witness; keep holdout separate from training."
+    },
+    {
+      "id": "scheduling-cpu",
+      "title": "Unschedulable CPU request",
+      "mechanism": "CPU request exceeds eligible node resources.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-scheduling-kind.sh"
+        ],
+        "markers": [
+          "capture_phase before",
+          "capture_phase during",
+          "capture_phase after",
+          "MATCHED_CONTROLLED_CPU_SCHEDULING_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-scheduling-oracle.py",
+        "fixture": "demo/go-observe/pod-scheduling-fixtures.yaml"
+      },
+      "dataset": {
+        "kind": "paired_holdout",
+        "family": "holdout-scheduling-cpu"
+      },
+      "next_gate": "Verify scheduler binding only: real one-node Kind CPU-filter failure and corrected replacement binding; separately verify kubelet/app health. The isolated scheduler fixture is not a real worker."
+    },
+    {
+      "id": "missing-pvc",
+      "title": "Missing PersistentVolumeClaim",
+      "mechanism": "Pod references a missing claim; distinguish from unrelated scheduling faults.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-scheduling-kind.sh"
+        ],
+        "markers": [
+          "missing-pvc",
+          "capture_phase before",
+          "capture_phase during",
+          "capture_phase after",
+          "MATCHED_CONTROLLED_MISSING_PVC_SCHEDULING_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-pvc-oracle.py",
+        "fixture": "demo/go-observe/pod-pvc-fixtures.yaml"
+      },
+      "dataset": {
+        "kind": "paired_holdout",
+        "family": "holdout-volume-missing-claim"
+      },
+      "next_gate": "Verify real one-node Kind missing-claim rejection and same-Pod scheduling after independently bound PV/PVC; separately verify mount, data access and application recovery."
+    },
+    {
+      "id": "readiness-wrong-port",
+      "title": "Readiness probe wrong port",
+      "mechanism": "Probe targets wrong port, distinct from the sentinel-gated healthy endpoint experiment.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-wrong-port-kind.yml",
+        "scripts": [
+          "demo/go-endpoint/wrong-port-kind.sh"
+        ],
+        "markers": [
+          "collect before",
+          "change_port 18081",
+          "collect during",
+          "change_port 8080",
+          "collect after"
+        ],
+        "native_commands": [
+          "capture-service-endpoints",
+          "replay-service-endpoints",
+          "diagnose-endpoints",
+          "evaluate-endpoints",
+          "capture-events",
+          "replay-events"
+        ],
+        "recovery_scope": "before_during_after",
+        "python_entrypoint": "demo/go-endpoint/wrong_port_lab.py",
+        "support_files": [
+          "demo/go-endpoint/wrong_port_event.py",
+          "demo/go-endpoint/wrong_port_event_capture.py",
+          "demo/go-endpoint/wrong_port_witness.py",
+          "demo/go-endpoint/wrong-port-fixtures.yaml",
+          "demo/go-endpoint/reader-role.yaml",
+          "demo/go-observe/sre-agent-event-rbac.yaml"
+        ]
+      },
+      "dataset": {
+        "kind": "paired_holdout",
+        "family": "holdout-readiness-port"
+      },
+      "next_gate": "Run exact disposable Kind rollout; verify actual kubelet wrong-port Warning, direct healthy and refused-port probes, Service recovery and downloaded native replay. Synthetic holdout remains test-only."
+    },
+    {
+      "id": "invalid-app-config",
+      "title": "Application configuration failure",
+      "mechanism": "Application exits due to invalid configuration, rather than generic process exit.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-invalid-config-kind.yml",
+        "scripts": [
+          "demo/go-observe/invalid-config-kind.sh"
+        ],
+        "markers": [
+          "for stage in before during after; do",
+          "invalid_config_lab.py fixture",
+          "invalid_config_lab.py collect",
+          "invalid_config_oracle.py --directory"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "capture-events",
+          "replay-pod",
+          "replay-events"
+        ],
+        "recovery_scope": "before_during_after",
+        "python_entrypoint": "demo/go-observe/invalid_config_lab.py",
+        "support_files": [
+          "demo/go-observe/invalid_config_oracle.py",
+          "demo/go-observe/invalid_app_config.py",
+          "demo/go-observe/invalid-config-rbac.yaml"
+        ],
+        "python_replay": "demo/go-observe/invalid_config_oracle.py"
+      },
+      "dataset": {
+        "kind": "paired_holdout",
+        "family": "holdout-crash-invalid-config"
+      },
+      "next_gate": "Run exact disposable Kind workflow; verify immutable config identity, mounted digest, actual kubelet BackOff and exit 78, previous log, and HTTP recovery in a replacement Pod, then independently replay downloaded evidence. Holdout remains test-only."
+    },
+    {
+      "id": "upstream-dns",
+      "title": "Upstream DNS resolution failure",
+      "mechanism": "Application lookup of an upstream dependency fails, distinct from client Service resolver lab.",
+      "coverage": "synthetic",
+      "lab": null,
+      "dataset": {
+        "kind": "paired_holdout",
+        "family": "holdout-upstream-dns"
+      },
+      "next_gate": "Execute the dedicated CoreDNS/Kind producer and replay at the exact revision and run attempt; independently accept the original evidence before promotion."
+    },
+    {
+      "id": "pod-memory-limit",
+      "title": "Container memory limit OOM",
+      "mechanism": "Memory limit exhaustion; current/last OOMKilled signal alone is not root-cause proof.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-memory-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-crashloop-kind.sh"
+        ],
+        "markers": [
+          "capture_phase before",
+          "capture_phase during",
+          "capture_phase after",
+          "MATCHED_CONTROLLED_MEMORY_LIMIT_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-crashloop-oracle.py",
+        "fixture": "demo/go-observe/pod-memory-fixtures.yaml",
+        "lifecycle_scenario": "memory-limit"
+      },
+      "dataset": {
+        "kind": "synthetic_train",
+        "family": "pod-memory-limit"
+      },
+      "next_gate": "Run exact dedicated Kind memory-limit workflow; verify actual kubelet OOMKilled exit 137, stable Pod/witness, bounded app memory, failed HTTP probe and recovered app with historical-only OOM; independently replay downloaded evidence. Existing Episode remains synthetic training only."
+    },
+    {
+      "id": "container-runtime-create",
+      "title": "Container creation error",
+      "mechanism": "Runtime fails to create a container before application start.",
+      "coverage": "planned",
+      "lab": null,
+      "dataset": null,
+      "next_gate": "Specify controlled runtime-independent reproducible workload, identity-bound error and recovery Oracle."
+    },
+    {
+      "id": "node-disk-pressure",
+      "title": "Node disk pressure eviction",
+      "mechanism": "Eviction due to verified node disk-pressure conditions.",
+      "coverage": "planned",
+      "lab": null,
+      "dataset": null,
+      "next_gate": "Design isolated bounded node pressure test; confirm eviction cause and recovery without affecting shared host."
+    },
+    {
+      "id": "liveness-restart-storm",
+      "title": "Liveness probe restart storm",
+      "mechanism": "Liveness probe repeatedly kills an otherwise running container.",
+      "coverage": "oracle_lab",
+      "lab": {
+        "workflow": ".github/workflows/go-pod-liveness-kind.yml",
+        "scripts": [
+          "demo/go-observe/pod-crashloop-kind.sh"
+        ],
+        "markers": [
+          "capture_phase before",
+          "capture_phase injected",
+          "capture_phase during",
+          "capture_phase after",
+          "capture_phase stable",
+          "MATCHED_CONTROLLED_LIVENESS_RESTART_RECOVERY"
+        ],
+        "native_commands": [
+          "capture-pod",
+          "replay-pod",
+          "verify-pod-report"
+        ],
+        "recovery_scope": "before_during_after",
+        "independent_evaluator": "demo/go-observe/pod-crashloop-oracle.py",
+        "fixture": "demo/go-observe/pod-liveness-fixtures.yaml",
+        "lifecycle_scenario": "liveness"
+      },
+      "dataset": null,
+      "next_gate": "Run exact disposable Kind liveness workflow: same original app serves HTTP while /livez is 503, at least two kubelet probe-specific Killing events and restarts, BackOff with clean SIGTERM exit, restored liveness and unchanged recovery container after stability interval; independently replay downloaded evidence."
+    }
+  ]
+}
