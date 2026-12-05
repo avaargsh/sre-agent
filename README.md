@@ -36,6 +36,19 @@ Use independently recorded source/scope pins, not values copied from an untruste
 
 The producer itself is unsigned and does not attest the local physical host. The summary is not a live observation, authenticated evidence, verified RCA, capacity/reservation authority, or execution authorization. This is a reporting-only bridge; do not attach it to automatic remediation or expose host-wide native metrics to other tenants. The tests use explicitly synthetic wire fixtures, not real GPU capture or a live CCP/SRE deployment.
 
+To co-display a GPU observation inside the existing **offline** Endpoint RCA:
+
+```bash
+agentic-aiops render-endpoint-capture ./endpoint-capture.json --format rca-json \
+  --ccp-gpu-capture ./gpu-capture.json \
+  --endpoint-sha256 "$INDEPENDENT_ENDPOINT_SHA256" \
+  --gpu-sha256 "$INDEPENDENT_GPU_SHA256" --gpu-producer-sha "$EXPECTED_CCP_SHA" \
+  --gpu-node "$EXPECTED_NODE" --gpu-node-uid "$EXPECTED_NODE_UID" \
+  --gpu-namespace "$EXPECTED_NAMESPACE" --gpu-as-of "$EVALUATION_UTC"
+```
+
+This opt-in operator-local path requires every independent pin, an exact reported namespace match, valid UTC capture intervals within five minutes of the same evaluation clock, and overlapping reported intervals. A rejected input produces exit 2 and no partial RCA. It adds only a separate `ccp_gpu_context` object (`sre.ccp-gpu-incident-context/v1`) to the unchanged RCA, including both archive digests. Optional local topology still uses its original validation. The Endpoint classification is still a reported claim, not native replay. Neither the common namespace label nor time overlap establishes same-cluster identity, Service-to-Node/Pod/GPU binding, causal evidence, business impact, recovery, or execution permission. GPU native observations are host-wide metrics, not tenant-attributed results. Do not distribute this report across tenant boundaries or feed it into an automatic action-authority path.
+
 ## Five-minute offline Endpoint RCA demo
 
 From a local repository checkout with Python 3.11 or later:

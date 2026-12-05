@@ -207,3 +207,47 @@ def summarize_ccp_gpu_capture(path: str | Path, *, sha256: str, producer_sha: st
         "capacity_authority": False,
         "execution_authorized": False,
     }
+
+
+def build_ccp_gpu_context(endpoint_summary: dict, path: str | Path, *,
+                          endpoint_sha256: str, sha256: str, producer_sha: str,
+                          node: str, node_uid: str, namespace: str, as_of: str) -> dict:
+    """Co-display independently pinned archives, never join Service to GPU.
+
+    The Endpoint summary must come from the local archive renderer. Its
+    classification remains a reported claim, not native Oracle replay.
+    """
+    _require(type(endpoint_sha256) is str
+             and re.fullmatch(r"[0-9a-f]{64}", endpoint_sha256) is not None)
+    _require(endpoint_summary["capture_sha256"] == endpoint_sha256)
+    _require(endpoint_summary["target"]["namespace"] == namespace)
+    clock = _timestamp(as_of)
+    start = _timestamp(endpoint_summary["reported_collection_started_at"])
+    finish = _timestamp(endpoint_summary["reported_observed_at"])
+    _require(start <= finish <= clock and clock - start <= 300 * NANO)
+    gpu = summarize_ccp_gpu_capture(path, sha256=sha256, producer_sha=producer_sha,
+                                    node=node, node_uid=node_uid, namespace=namespace,
+                                    as_of=as_of)
+    gpu_start = _timestamp(gpu["reported_capture_started_at"])
+    gpu_finish = _timestamp(gpu["reported_capture_finished_at"])
+    _require(max(start, gpu_start) <= min(finish, gpu_finish))
+    return {
+        "schema_version": "sre.ccp-gpu-incident-context/v1",
+        "endpoint_capture_sha256": endpoint_sha256,
+        "gpu_observation": gpu,
+        "association": "REPORTED_NAMESPACE_AND_TIME_WINDOW_ONLY",
+        "reported_namespace_matches": True,
+        "reported_time_windows_overlap": True,
+        "same_cluster_verified": False,
+        "service_to_node_verified": False,
+        "service_to_gpu_verified": False,
+        "native_metrics_scope": "HOST_WIDE_REPORTED_NOT_TENANT_ATTRIBUTED",
+        "source_authenticated": False,
+        "independently_verified": False,
+        "root_cause_verified": False,
+        "business_impact_verified": False,
+        "recovery_verified": False,
+        "collection_authorized": False,
+        "capacity_authority": False,
+        "execution_authorized": False,
+    }

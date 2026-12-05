@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from agentic_aiops.ccp_gpu_capture import summarize_ccp_gpu_capture
+from agentic_aiops.demo_endpoint import export_demo_fixture
 
 SHA = "6aa4785b8686edde79a3b9a1e5320205703b57fe"
 UUID = "GPU-00000000-0000-0000-0000-000000000001"
@@ -183,6 +184,117 @@ class CCPGPUCaptureTests(unittest.TestCase):
         self.assertEqual(denied.returncode, 2)
         self.assertEqual(denied.stdout, "")
         self.assertIn("UNKNOWN", denied.stderr)
+
+
+class GPUIncidentContextTests(unittest.TestCase):
+    """Real Python CLI subprocesses; both archives are synthetic fixtures."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.endpoint_path = Path(tmp.name) / "endpoint.json"
+        self.gpu_path = Path(tmp.name) / "gpu.json"
+        self.topology_path = Path(tmp.name) / "topology.json"
+        f = export_demo_fixture("readiness")
+        self.endpoint = json.loads(json.dumps(f["capture"]).replace("2026-01-01T", "2026-12-05T"))
+        self.gpu = json.loads(json.dumps(fixture()).replace('"models"', '"demo"'))
+        self.topology_path.write_text(json.dumps(f["topology"]))
+        self.base = [sys.executable, "-m", "agentic_aiops.cli", "render-endpoint-capture",
+                     str(self.endpoint_path), "--format", "rca-json",
+                     "--topology-snapshot", str(self.topology_path)]
+
+    def command(self):
+        endpoint_raw = json.dumps(self.endpoint).encode()
+        gpu_raw = json.dumps(self.gpu).encode()
+        self.endpoint_path.write_bytes(endpoint_raw)
+        self.gpu_path.write_bytes(gpu_raw)
+        return self.base + ["--ccp-gpu-capture", str(self.gpu_path),
+                            "--endpoint-sha256", hashlib.sha256(endpoint_raw).hexdigest(),
+                            "--gpu-sha256", hashlib.sha256(gpu_raw).hexdigest(),
+                            "--gpu-producer-sha", SHA, "--gpu-node", "gpu-worker",
+                            "--gpu-node-uid", "node-uid", "--gpu-namespace", "demo",
+                            "--gpu-as-of", NOW]
+
+    def run_cli(self, command):
+        return subprocess.run(command, capture_output=True, text=True, check=False)
+
+    def assert_denied(self, command):
+        result = self.run_cli(command)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_attached_context_leaves_existing_rca_identical(self):
+        command = self.command()
+        baseline = self.run_cli(self.base)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        run = self.run_cli(command)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads(run.stdout)
+        context = report.pop("ccp_gpu_context")
+        self.assertEqual(report, json.loads(baseline.stdout))
+        self.assertEqual(context["schema_version"], "sre.ccp-gpu-incident-context/v1")
+        self.assertEqual(context["endpoint_capture_sha256"], report["endpoint_observation"]["capture_sha256"])
+        self.assertEqual(context["gpu_observation"]["archive_sha256"], command[command.index("--gpu-sha256") + 1])
+        self.assertEqual(context["association"], "REPORTED_NAMESPACE_AND_TIME_WINDOW_ONLY")
+        self.assertEqual(context["native_metrics_scope"], "HOST_WIDE_REPORTED_NOT_TENANT_ATTRIBUTED")
+        self.assertIs(context["reported_time_windows_overlap"], True)
+        for key in ("same_cluster_verified", "service_to_node_verified", "service_to_gpu_verified",
+                    "source_authenticated", "independently_verified", "root_cause_verified",
+                    "business_impact_verified", "recovery_verified", "collection_authorized",
+                    "capacity_authority", "execution_authorized"):
+            self.assertIs(context[key], False)
+        self.assertNotIn(UUID, json.dumps(context))
+        self.assertNotIn("opaque-device", json.dumps(context))
+
+    def test_all_pins_and_rca_format_required(self):
+        command = self.command()
+        for flag in ("--endpoint-sha256", "--gpu-sha256", "--gpu-producer-sha",
+                     "--gpu-node", "--gpu-node-uid", "--gpu-namespace", "--gpu-as-of",
+                     "--ccp-gpu-capture"):
+            i = command.index(flag)
+            with self.subTest(flag=flag):
+                self.assert_denied(command[:i] + command[i+2:])
+        summary = command.copy()
+        summary[summary.index("--format") + 1] = "summary"
+        # Remove topology so this exercise reaches the GPU-specific format gate.
+        i = summary.index("--topology-snapshot")
+        self.assert_denied(summary[:i] + summary[i+2:])
+
+    def test_wrong_pins_or_scope_no_partial_rca(self):
+        for flag, value in (("--endpoint-sha256", "0"*64), ("--gpu-sha256", "0"*64),
+                            ("--gpu-producer-sha", "0"*40), ("--gpu-node", "other"),
+                            ("--gpu-node-uid", "other"), ("--gpu-namespace", "other")):
+            with self.subTest(flag=flag):
+                command = self.command()
+                command[command.index(flag)+1] = value
+                self.assert_denied(command)
+        # A valid GPU archive from another namespace still cannot be co-displayed.
+        self.gpu = fixture()
+        command = self.command()
+        command[command.index("--gpu-namespace")+1] = "models"
+        self.assert_denied(command)
+
+    def test_temporal_gate_disjoint_reversed_future_stale_and_precision(self):
+        for start, finish in (
+            ("2026-12-05T00:00:07Z", "2026-12-05T00:00:09Z"),
+            ("2026-12-05T00:00:03Z", "2026-12-05T00:00:01Z"),
+            ("2026-12-05T00:00:00Z", "2026-12-05T00:01:01Z"),
+            ("2026-12-04T23:55:59Z", "2026-12-05T00:00:03Z"),
+            ("2026-12-05T00:00:00Z", "2026-12-05T00:00:00.999999999Z"),
+            ("not-a-timestamp", "2026-12-05T00:00:03Z"),
+        ):
+            with self.subTest(start=start, finish=finish):
+                self.endpoint["report"]["collection_started_at"] = start
+                self.endpoint["report"]["observed_at"] = finish
+                self.assert_denied(self.command())
+
+    def test_tamper_after_pin_rejected(self):
+        command = self.command()
+        self.endpoint_path.write_bytes(self.endpoint_path.read_bytes() + b" ")
+        self.assert_denied(command)
+        command = self.command()
+        self.gpu_path.write_bytes(self.gpu_path.read_bytes() + b" ")
+        self.assert_denied(command)
 
 
 if __name__ == "__main__":

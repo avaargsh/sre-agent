@@ -49,6 +49,14 @@ def main() -> None:
     endpoint.add_argument("--format", choices=("summary", "rca-json"), default="summary")
 
     endpoint.add_argument("--topology-snapshot", help="attach a separate local Service inventory to RCA JSON")
+    endpoint.add_argument("--ccp-gpu-capture", help="co-display a pinned local GPU archive in RCA JSON")
+    endpoint.add_argument("--endpoint-sha256", help="independent Endpoint archive pin for GPU context")
+    endpoint.add_argument("--gpu-sha256", help="independent GPU archive pin")
+    endpoint.add_argument("--gpu-producer-sha", help="expected reported CCP build revision")
+    endpoint.add_argument("--gpu-node")
+    endpoint.add_argument("--gpu-node-uid")
+    endpoint.add_argument("--gpu-namespace")
+    endpoint.add_argument("--gpu-as-of", help="independent UTC evaluation clock for both archives")
 
     replay = subparsers.add_parser(
         "replay-endpoint-rca", help="replay a pinned Endpoint capture with the native Go CLI, then render RCA"
@@ -140,6 +148,12 @@ def main() -> None:
     if args.command == "render-endpoint-capture":
         if args.topology_snapshot is not None and args.format != "rca-json":
             endpoint.error("--topology-snapshot requires --format rca-json")
+        gpu_pins = (args.endpoint_sha256, args.gpu_sha256, args.gpu_producer_sha,
+                    args.gpu_node, args.gpu_node_uid, args.gpu_namespace, args.gpu_as_of)
+        if args.ccp_gpu_capture is None and any(pin is not None for pin in gpu_pins):
+            endpoint.error("GPU context pins require --ccp-gpu-capture")
+        if args.ccp_gpu_capture is not None and (args.format != "rca-json" or not all(gpu_pins)):
+            endpoint.error("GPU context requires --format rca-json and all independent archive/scope/clock pins")
         try:
             summary = summarize_endpoint_capture(args.path)
             if args.format == "rca-json":
@@ -151,6 +165,18 @@ def main() -> None:
                 summary = attach_topology_context(summary, args.topology_snapshot)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 endpoint.error("invalid or mismatched topology snapshot")
+        if args.ccp_gpu_capture is not None:
+            from .ccp_gpu_capture import build_ccp_gpu_context
+
+            try:
+                summary["ccp_gpu_context"] = build_ccp_gpu_context(
+                    summary["endpoint_observation"], args.ccp_gpu_capture,
+                    endpoint_sha256=args.endpoint_sha256, sha256=args.gpu_sha256,
+                    producer_sha=args.gpu_producer_sha, node=args.gpu_node,
+                    node_uid=args.gpu_node_uid, namespace=args.gpu_namespace, as_of=args.gpu_as_of,
+                )
+            except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+                endpoint.error("UNKNOWN: GPU incident context rejected; no RCA emitted")
         print(json.dumps(summary, indent=2, allow_nan=False))
         return
 
