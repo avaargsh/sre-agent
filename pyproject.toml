@@ -15,7 +15,8 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "cryptography>=42.0"]
+trust = ["cryptography>=42.0"]
 # Experimental LAB-only CUDA capture dependencies, not an environment lock.
 # An issuer-verified model/runtime and production training gate are not supplied.
 capture = ["torch>=2.6,<3", "transformers>=4.55,<5"]

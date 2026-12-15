@@ -10,13 +10,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import stat
 from pathlib import Path
 from typing import Any, Callable
 
 from .grpo_import import _verify_pin
-from .grpo_training import SREEpisode, _MAX_FILE_BYTES, _read_bounded_bytes, load_episodes_bytes
+from .grpo_training import SREEpisode, _MAX_FILE_BYTES, load_episodes_bytes
 
 _LORA_NAME = re.compile(r"(.+)\.lora_([AB])(?:\.default)?\.weight\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -32,11 +33,27 @@ def freeze_train_dataset(
     path: str | Path, *, expected_dataset_sha256: str | None = None,
 ) -> tuple[tuple[SREEpisode, ...], str]:
     """Parse only the dataset bytes used for the reported/external digest."""
-    source = Path(path)
-    info = source.lstat()
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("train dataset must be a regular non-symlink file")
-    raw = _read_bounded_bytes(source, limit=_MAX_FILE_BYTES, name="train dataset")
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise ValueError("secure bounded train dataset admission unavailable")
+    # Check the opened inode, not a pathname that may be replaced before open.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ValueError("train dataset must be a readable regular non-symlink file") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("train dataset must be a regular non-symlink file")
+        if not 0 < info.st_size <= _MAX_FILE_BYTES:
+            raise ValueError("empty or oversized train dataset")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(_MAX_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not raw or len(raw) > _MAX_FILE_BYTES:
+        raise ValueError("empty or oversized train dataset")
     digest = hashlib.sha256(raw).hexdigest()
     if expected_dataset_sha256 is not None:
         digest = _verify_pin(raw, expected_dataset_sha256, "dataset_sha256")
@@ -66,7 +83,7 @@ def snapshot_lora_parameters(
     total_elements = 0
     names: set[str] = set()
     slots: set[str] = set()
-    pairs: dict[str, set[str]] = {}
+    pairs: dict[str, dict[str, int]] = {}
     for name, tensor in model.named_parameters():
         if type(name) is not str or not name:
             raise ValueError("invalid parameter name")
@@ -86,10 +103,10 @@ def snapshot_lora_parameters(
         if canonical in slots:
             raise ValueError(f"duplicate or aliased LoRA parameter: {name}")
         slots.add(canonical)
-        pairs.setdefault(prefix, set()).add(kind)
         shape = tuple(tensor.shape)
-        if not shape or any(type(n) is not int or n <= 0 for n in shape):
+        if len(shape) != 2 or any(type(n) is not int or n <= 0 for n in shape):
             raise ValueError(f"invalid LoRA parameter shape: {name}")
+        pairs.setdefault(prefix, {})[kind] = shape[0] if kind == "A" else shape[1]
         elements = tensor.numel()
         if type(elements) is not int or elements != math.prod(shape):
             raise ValueError(f"invalid LoRA element count: {name}")
@@ -104,8 +121,10 @@ def snapshot_lora_parameters(
         total_elements += elements
     if trainable_count == 0:
         raise ValueError("no trainable LoRA adapter parameters")
-    if any(kinds != {"A", "B"} for kinds in pairs.values()):
+    if any(set(ranks) != {"A", "B"} for ranks in pairs.values()):
         raise ValueError("missing LoRA A/B parameter pair")
+    if any(ranks["A"] != ranks["B"] for ranks in pairs.values()):
+        raise ValueError("LoRA A/B rank mismatch")
     layouts.sort(key=lambda row: row[0])
     samples.sort(key=lambda row: row[0])
     return {

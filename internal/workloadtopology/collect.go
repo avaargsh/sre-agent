@@ -98,8 +98,22 @@ func readSnapshot(ctx context.Context, hc *http.Client, u *url.URL, path, token 
 // Exact byte equality across each pair is conservative: even harmless status
 // or serialization changes cause UNKNOWN. This is not an atomic API snapshot.
 func Collect(ctx context.Context, c CollectConfig) (Observation, error) {
+	return collect(ctx, c, "", "", false)
+}
+
+// CollectDiscovered resolves the ReplicaSet solely from the pinned Pod's
+// controller reference. The discovery read is included in the stability check;
+// an unowned or replaced Pod cannot choose an arbitrary GET path.
+func CollectDiscovered(ctx context.Context, c CollectConfig, deploymentRV, podRV string) (Observation, error) {
+	if c.ReplicaSetName != "" || !bounded(deploymentRV, 256) || !bounded(podRV, 256) {
+		return Observation{}, ErrUnknown
+	}
+	return collect(ctx, c, deploymentRV, podRV, true)
+}
+
+func collect(ctx context.Context, c CollectConfig, deploymentRV, podRV string, discover bool) (Observation, error) {
 	t := c.Target
-	if len(t.Namespace) > 63 || !dnsLabel.MatchString(t.Namespace) || !validName(t.DeploymentName) || !validName(t.PodName) || !validName(c.ReplicaSetName) || !identity(t.DeploymentUID, 128) || !identity(t.PodUID, 128) || t.DeploymentUID == t.PodUID {
+	if len(t.Namespace) > 63 || !dnsLabel.MatchString(t.Namespace) || !validName(t.DeploymentName) || !validName(t.PodName) || (!discover && !validName(c.ReplicaSetName)) || !identity(t.DeploymentUID, 128) || !identity(t.PodUID, 128) || t.DeploymentUID == t.PodUID {
 		return Observation{}, ErrUnknown
 	}
 	u, err := sourceURL(c.APIURL)
@@ -120,7 +134,24 @@ func Collect(ctx context.Context, c CollectConfig) (Observation, error) {
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	base := "/apis/apps/v1/namespaces/" + t.Namespace
-	paths := []string{base + "/deployments/" + t.DeploymentName, base + "/replicasets/" + c.ReplicaSetName, "/api/v1/namespaces/" + t.Namespace + "/pods/" + t.PodName}
+	podPath := "/api/v1/namespaces/" + t.Namespace + "/pods/" + t.PodName
+	var discovery Snapshot
+	if discover {
+		discovery, err = readSnapshot(ctx, &hc, u, podPath, c.BearerToken)
+		if err != nil {
+			return Observation{}, ErrUnknown
+		}
+		p, meta, e := inspect(discovery, "v1", "Pod")
+		if e != nil || p.Namespace != t.Namespace || p.Name != t.PodName || p.UID != t.PodUID || p.ResourceVersion != podRV {
+			return Observation{}, ErrUnknown
+		}
+		ref, e := controller(meta)
+		if e != nil || ref.version != "apps/v1" || ref.kind != "ReplicaSet" || !validName(ref.name) {
+			return Observation{}, ErrUnknown
+		}
+		c.ReplicaSetName = ref.name
+	}
+	paths := []string{base + "/deployments/" + t.DeploymentName, base + "/replicasets/" + c.ReplicaSetName, podPath}
 	snaps := make([]Snapshot, 3)
 	for i, path := range paths {
 		snaps[i], err = readSnapshot(ctx, &hc, u, path, c.BearerToken)
@@ -128,8 +159,11 @@ func Collect(ctx context.Context, c CollectConfig) (Observation, error) {
 			return Observation{}, ErrUnknown
 		}
 	}
+	if discover && !bytes.Equal(discovery.Raw, snaps[2].Raw) {
+		return Observation{}, ErrUnknown
+	}
 	report, err := Verify(t, snaps[0], snaps[1], snaps[2])
-	if err != nil || report.Sources[1].Name != c.ReplicaSetName {
+	if err != nil || report.Sources[1].Name != c.ReplicaSetName || (discover && report.Sources[0].ResourceVersion != deploymentRV) {
 		return Observation{}, ErrUnknown
 	}
 	confirmed := make([]Snapshot, 3)

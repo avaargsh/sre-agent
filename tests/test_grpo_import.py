@@ -180,3 +180,51 @@ def test_import_command_produces_replayable_receipt(tmp_path):
                             capture_output=True, check=False)
     assert replay.returncode != 0
     assert output.exists()
+
+
+@pytest.mark.parametrize("tool,observation", [
+    ("kubernetes.get_services", "Service port 8080 targets 1"),
+    ("kubernetes.get_endpointslices", "EndpointSlice has one ready endpoint"),
+    ("kubernetes.get_networkpolicies", "NetworkPolicy egress isolates selected Pod"),
+])
+def test_import_frozen_network_resource_evidence_requires_matching_review_pin(tmp_path, tool, observation):
+    source, manifest, old_pin = inputs(tmp_path)
+    payload = json.loads(source.read_text())
+    source_observation = next(item for item in payload["bundle"]["evidence"]
+                              if item["evidence_id"] == "e-k8s-1")
+    source_observation["observation"] = observation
+    write_payload(source, payload)
+    proposed = approval_for(source)
+    proposed["evidence_tools"]["e-k8s-1"] = tool
+    proposed["oracle"].update(root_cause_id="reviewed_fixture_label",
+                              required_evidence_ids=["e-k8s-1"])
+    pin = write_payload(manifest, proposed)
+    output = tmp_path / "network.jsonl"
+    with pytest.raises(ValueError, match="approval_sha256"):
+        run_import(source, manifest, old_pin, output)
+    assert not output.exists()
+    receipt = run_import(source, manifest, pin, output)
+    ep, = load_episodes(output)
+    obs = next(item for item in ep.observations if item.evidence_id == "e-k8s-1")
+    assert obs.tool == tool and obs.text == observation
+    assert receipt["independent_issuer_verified"] is False
+    assert receipt["live_fault_injection_verified"] is False
+    assert "reviewed_fixture_label" not in build_prompt(ep)
+
+
+@pytest.mark.parametrize("tool,problem", [
+    ("kubernetes.exec", "read-only"),
+    ("kubernetes.get_secrets", "read-only"),
+    ("kubernetes.patch_services", "read-only"),
+    ("kubernetes.get_services", "tool source"),
+])
+def test_network_resource_import_refuses_unsafe_or_mismatched_tool(tmp_path, tool, problem):
+    source, manifest, _ = inputs(tmp_path)
+    proposed = approval_for(source)
+    # This evidence was sourced from Prometheus, not Kubernetes.
+    proposed["evidence_tools"]["e-metrics-1"] = tool
+    pin = write_payload(manifest, proposed)
+    output = tmp_path / "invalid.jsonl"
+    with pytest.raises(ValueError, match=problem):
+        run_import(source, manifest, pin, output)
+    assert not output.exists()

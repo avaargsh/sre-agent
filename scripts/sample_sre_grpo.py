@@ -12,6 +12,7 @@ import json
 import sys
 from pathlib import Path
 
+from agentic_aiops.grpo_dataset_approval import verify_training_admission
 from agentic_aiops.grpo_rollout_capture import (
     capture_rollout_groups,
     prepare_capture,
@@ -28,6 +29,12 @@ def main() -> int:
                         help="allow fewer than 8 train rows for a smoke experiment")
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--expected-dataset-sha256", required=True)
+    parser.add_argument("--release-receipt", type=Path, required=True)
+    parser.add_argument("--expected-release-receipt-sha256", required=True)
+    parser.add_argument("--approval", type=Path, required=True)
+    parser.add_argument("--expected-approval-sha256", required=True)
+    parser.add_argument("--keyring", type=Path, required=True)
+    parser.add_argument("--expected-keyring-sha256", required=True)
     parser.add_argument("--model", required=True, help="Qwen/Qwen3-* model ID")
     parser.add_argument("--revision", required=True,
                         help="full 40-character lowercase Hugging Face commit")
@@ -41,7 +48,7 @@ def main() -> int:
     if not args.execute or not args.lab_only:
         parser.error("CUDA sampling requires --execute and --lab-only")
     try:
-        selected, _ = prepare_capture(
+        selected, dataset_sha = prepare_capture(
             args.dataset,
             expected_dataset_sha256=args.expected_dataset_sha256,
             model=args.model, model_revision=args.revision,
@@ -49,6 +56,18 @@ def main() -> int:
             seed=args.seed, max_new_tokens=args.max_new_tokens,
             output=args.output, manifest=args.manifest,
         )
+        admission = verify_training_admission(
+            args.release_receipt, args.approval, args.keyring, args.dataset,
+            expected_release_receipt_sha256=args.expected_release_receipt_sha256,
+            expected_approval_sha256=args.expected_approval_sha256,
+            expected_keyring_sha256=args.expected_keyring_sha256,
+        )
+        if admission["train_dataset_sha256"] != dataset_sha:
+            raise ValueError("signed training admission does not match capture dataset")
+        if tuple(ep.episode_id for ep in admission["episodes"]) != tuple(
+            ep.episode_id for ep in selected
+        ):
+            raise ValueError("signed training admission Episode inventory mismatch")
     except (OSError, ValueError) as exc:
         print(f"UNKNOWN: Qwen3 capture preflight rejected: {exc}", file=sys.stderr)
         return 3
@@ -106,6 +125,16 @@ def main() -> int:
         )
 
     try:
+        # Re-check key revocation and the exact approval immediately before
+        # the first prompt is passed to the loaded model.
+        admission = verify_training_admission(
+            args.release_receipt, args.approval, args.keyring, args.dataset,
+            expected_release_receipt_sha256=args.expected_release_receipt_sha256,
+            expected_approval_sha256=args.expected_approval_sha256,
+            expected_keyring_sha256=args.expected_keyring_sha256,
+        )
+        if admission["train_dataset_sha256"] != args.expected_dataset_sha256:
+            raise ValueError("signed training admission does not match capture dataset")
         receipt = capture_rollout_groups(
             args.dataset,
             expected_dataset_sha256=args.expected_dataset_sha256,
@@ -114,6 +143,7 @@ def main() -> int:
             model=args.model, model_revision=args.revision,
             group_size=args.num_generations,
             seed=args.seed, max_new_tokens=args.max_new_tokens,
+            training_admission=admission,
         )
     except (OSError, ValueError) as exc:
         print(f"UNKNOWN: rollout capture rejected: {exc}", file=sys.stderr)

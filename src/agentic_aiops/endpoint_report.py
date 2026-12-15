@@ -68,8 +68,8 @@ def _slice_membership(slices: dict, target: dict) -> dict:
             "label_only": len(seen_uids) - owner_matches}
 
 
-def summarize_endpoint_capture(path: str | Path) -> dict:
-    """Check byte/digest binding and display explicitly unverified claims."""
+def _load_endpoint_capture(path: str | Path) -> tuple[dict, dict, dict]:
+    """Read once; return the summary and its digest-bound source documents."""
     raw = read_bounded_input(path, MAX_CAPTURE_BYTES)
     capture = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
     report = capture["report"]
@@ -114,7 +114,7 @@ def summarize_endpoint_capture(path: str | Path) -> dict:
     if (not isinstance(slices, dict) or slices.get("kind") != "EndpointSliceList"
             or not isinstance(slices.get("items"), list)):
         raise ValueError("invalid archived EndpointSliceList envelope")
-    return {
+    summary = {
         "schema_version": "endpoint-observation-summary/v1",
         "capture_sha256": _digest(raw),
         "target": target,
@@ -131,6 +131,12 @@ def summarize_endpoint_capture(path: str | Path) -> dict:
         "root_cause_verified": False,
         "execution_authorized": False,
     }
+    return summary, report, slices
+
+
+def summarize_endpoint_capture(path: str | Path) -> dict:
+    """Check byte/digest binding and display explicitly unverified claims."""
+    return _load_endpoint_capture(path)[0]
 
 
 def render_endpoint_rca(summary: dict) -> dict:
