@@ -2,11 +2,67 @@
 
 > **Go experimental development baseline (2026-11-25):** The Go CLI supports scoped Alertmanager `plan-alert`, **read-only** Kubernetes/Prometheus `investigate-alert`, offline `verify-alert-evidence`, SLI and fault Oracles, RCA human-review policy verification, laboratory-only signed evidence controls, and native Service/EndpointSlice capture plus digest-pinned offline Oracle replay. The disposable-Kind Golden Incident harness now gates its independent Episode evaluation on the frozen native replay receipt matching the separate endpoint prediction. PRs #104–#106 hardened native JSON field admission across Observer, SLI and Service/EndpointSlice Oracles; case-insensitive aliases are checked against typed schemas while case-sensitive map keys and opaque `json.RawMessage` remain data. These are independently integrated development features, not an end-to-end production-approved Go SRE Agent. The legacy Python Golden Incident is a separate historical demo, **not proof the Go CLI has a production remediation workflow**. See [Go rewrite plan](docs/go-rewrite-plan.md) and [SRE Golden Incident P0 acceptance plan](docs/sre-p0-golden-path.md).
 >
-> These are **development features**, not authenticated alert provenance, independent RCA truth, verified production recovery, or permission to modify a real cluster. #11 SFT/GRPO remains Draft and CPU-only validation does not prove GPU training. The current main tree has **not** yet received verified exact-main full-repository Go race/vet/build and live Kind acceptance; pre-merge or isolated-package checks must not be called final-`main` certification.
+> These are **development features**, not authenticated alert provenance, independent RCA truth, verified production recovery, or permission to modify a real cluster. #11 SFT/GRPO remains Draft and CPU-only validation does not prove GPU training. The fixed main source `88f8b062210f7aa720dcbe7f367449bce7a33aeb` has now passed the actual local native checks below; live Kind, hosted CI and production acceptance remain separate and unverified. Do not call an isolated source or candidate check final production certification.
 >
 > Read-only example: `go run ./cmd/sre-agent verify-bundle --scenario --file benchmarks/scenarios/checkout-latency.json`. `STRUCTURALLY_VALID` and `STRUCTURALLY_LINKED` attest only internal consistency, **not source authentication**.
 
-Evidence-first Agentic incident investigation and safe remediation, with a runnable **Golden Incident v0.1** spanning Prometheus, Kubernetes, a Decision Gateway and Temporal durable approval.
+Evidence-first incident investigation: inspect scoped Kubernetes and Prometheus observations, replay evidence, and distinguish observed facts from unverified RCA hypotheses. The current Go path is read-only. The historical Python Golden Incident is a separate demo, not a production remediation claim.
+
+## Install with an AI coding agent
+
+Give your coding agent the [fixed source](https://github.com/avaargsh/sre-agent/tree/88f8b062210f7aa720dcbe7f367449bce7a33aeb) and this task:
+
+> From this exact public source revision, prepare a private local installation
+> of the read-only SRE preview, build and verify the native Go CLI and Python
+> wheel, replay the two synthetic Endpoint cases, and return the observed
+> facts, evidence hashes, unverified hypotheses and actual verification status.
+> Do not contact a live cluster, request production credentials, dispatch a
+> repair, or claim verified root cause.
+
+For the verified Linux/amd64 source path, use Go 1.27.5 and Python 3.12 with
+venv/pip. A clean source build needs the approved Python build dependencies;
+installation of the resulting wheel is offline:
+
+```sh
+git clone https://github.com/avaargsh/sre-agent.git
+cd sre-agent
+git checkout --detach 88f8b062210f7aa720dcbe7f367449bce7a33aeb
+test "$(git rev-parse HEAD)" = 88f8b062210f7aa720dcbe7f367449bce7a33aeb
+test -z "$(git status --porcelain)"
+build="$(mktemp -d)"
+python3 -m venv "$build/.venv"
+"$build/.venv/bin/python" -m pip install 'hatchling==1.29.0'
+SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" "$build/.venv/bin/python" -m pip wheel --no-build-isolation --no-deps . -w "$build/wheel"
+"$build/.venv/bin/python" -m pip install --no-index --no-deps "$build"/wheel/*.whl
+CGO_ENABLED=0 go build -trimpath -buildvcs=true -o "$build/sre-agent" ./cmd/sre-agent
+go version -m "$build/sre-agent"
+sha256sum "$build/sre-agent" "$build"/wheel/*.whl
+"$build/.venv/bin/python" scripts/verify_installed_endpoint.py --cli "$build/.venv/bin/agentic-aiops"
+"$build/sre-agent" verify-bundle --scenario --file benchmarks/scenarios/checkout-latency.json
+"$build/.venv/bin/agentic-aiops" demo-endpoint --case readiness
+```
+
+Keep generated files outside the clean checkout; verify `vcs.revision` and `vcs.modified=false` in the native binary. Use a new checkout and keep the source commit/tree and artifact hashes with
+the outputs. The source build is not a signed release; the generated local
+hash alone does not authenticate an issuer. The verifier and replay operate
+on explicitly synthetic benchmark fixtures; the CLI exits with no valid
+receipt on wrong digest or invalid evidence. See [native Endpoint replay](docs/go-endpoint-oracle.md#offline-pinned-native-archive-replay).
+
+### Exact fixed-source acceptance — 2026-12-24
+
+At `88f8b062210f7aa720dcbe7f367449bce7a33aeb` (tree
+`531e0a0397449171adc084000e45440c57e97d3e`), a clean local build passed
+1,191 Python 3.12 tests, 18 Go packages with race detection and Go vet,
+native VCS-clean Linux/amd64 build and an independently installed wheel.
+Both synthetic Endpoint cases and native replay passed; wrong digest failed
+closed. The same exact native binary read an actual disposable Kubernetes
+API v1.36.2 / etcd 3.6.8 and Prometheus 3.17.0 with synthetic API objects
+and a synthetic scrape sample: 2 observations, structural verification,
+zero supported hypotheses, restricted read-only RBAC denied Secret reads
+and scale patch, and revocation produced UNKNOWN/no new evidence.
+There was no scheduled workload or real incident. Those checks are not
+Kind acceptance, deployed authority, root-cause or recovery verification,
+a signed public release, or a production permission.
 
 ## Go read-only investigation baseline
 
