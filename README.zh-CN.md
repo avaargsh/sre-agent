@@ -26,7 +26,16 @@
 
 > 从固定源码版本在私有本地目录构建和校验只读 SRE Agent 原生程序与 Python wheel，离线安装，运行两个合成 Endpoint 调查案例，验收证据重放和拒绝错误摘要，返回真实运行结果、源码版本及校验值。不要接触生产集群、读取真实凭据、执行修复或声称验证根因。
 
-从可信固定源码体验的命令见英文 [一键体验流程](README.md#install-with-an-ai-coding-agent)。首次从源码构建需要 Go 1.27.5、Python 3.12、venv/pip 及经批准的 Hatchling 构建依赖；生成的 wheel 可离线安装。官方签名发行包尚未发布，不要从未验证来源执行安装脚本。
+对包含源码验收入口的可信、干净公开 checkout，采用 Linux/amd64、Go 1.27.5 和 Python 3.12：
+
+```sh
+python3 -B scripts/verify_installed_endpoint.py --source --expect-source "$trusted_source_sha"
+```
+
+将变量设为独立选定的完整 Git SHA。该入口构建原生 CLI 与 wheel，离线安装 wheel，
+运行原有两个合成 Endpoint 调查、原生摘要钉住重放及错误摘要拒绝，输出机器可读回执。
+可用 `--retain-dir` 指向检出目录之外的全新私有安装路径。它不会读取生产集群、
+执行修复或把合成观察当成根因。手工固定源码路径见英文 [一键体验流程](README.md#install-with-an-ai-coding-agent)。首次从源码构建需要 Go 1.27.5、Python 3.12、venv/pip 及经批准的 Hatchling 构建依赖；生成的 wheel 可离线安装。官方签名发行包尚未发布，不要从未验证来源执行安装脚本。
 
 ### 2026-12-24 固定源码实际验收
 
