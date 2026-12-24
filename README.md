@@ -19,9 +19,26 @@ Give your coding agent the [fixed source](https://github.com/avaargsh/sre-agent/
 > Do not contact a live cluster, request production credentials, dispatch a
 > repair, or claim verified root cause.
 
-For the verified Linux/amd64 source path, use Go 1.27.5 and Python 3.12 with
-venv/pip. A clean source build needs the approved Python build dependencies;
-installation of the resulting wheel is offline:
+For a **fresh checkout of an independently selected trusted commit** that
+contains the source verifier, use one command (Linux/amd64, Go 1.27.5,
+Python 3.12 with venv/pip, Git and build dependency network access):
+
+```sh
+python3 -B scripts/verify_installed_endpoint.py --source --expect-source "$trusted_source_sha"
+```
+
+Set `trusted_source_sha` to the full reviewed Git SHA. This checks actual
+source tree bytes and refuses dirty/ignored inputs, builds a native CLI and
+a wheel in private storage, installs the wheel in a separate offline
+environment, verifies both synthetic Endpoint cases and digest-pinned
+native replay, and returns one JSON receipt with source/tree, artifacts
+and evidence hashes. The original installed-CLI verification remains
+available. Use `--retain-dir` with a new path under a private existing
+parent outside the checkout to keep the verified wheel, binary and local
+Python CLI. No cluster, model, credentials or write operation is invoked;
+the fixture evidence remains synthetic and non-production.
+The following manual fixed-source path remains available:
+
 
 ```sh
 git clone https://github.com/avaargsh/sre-agent.git
