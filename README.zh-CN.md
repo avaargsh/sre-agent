@@ -1,11 +1,11 @@
 # Agentic AIOps
 
-> **Go 重构进度（2026-11-23，开发基线）：** Go CLI 已包含 Alertmanager 告警规划、限定范围的 Kubernetes/Prometheus 只读调查、证据校验、SLI/故障 Oracle、RCA 人审门禁，以及实验室证据签名等独立切片，**不再仅限 G0**。当前仍缺少在同一个最终 `main` 提交上完成的 Python 3.11/3.12、Go 和 kind 全量集成验收。原 Python Golden Incident 仅作为历史对照，不代表 Go 版已具备可投产的自动修复能力。详见 [Go 重构方案](docs/go-rewrite-plan.md) 与 [P0 验收路线](docs/sre-p0-golden-path.md)。
+> **Go 重构进度（2026-11-23，开发基线）：** Go CLI 已包含 Alertmanager 告警规划、限定范围的 Kubernetes/Prometheus 只读调查、证据校验、SLI/故障 Oracle、RCA 人审门禁，以及实验室证据签名等独立切片，**不再仅限 G0**。已在固定主干源码 `88f8b062210f7aa720dcbe7f367449bce7a33aeb` 完成真实本地原生验收（见下文）；Python 3.11 矩阵、Hosted CI、真实 Kind 和生产验收仍未完成。原 Python Golden Incident 仅作为历史对照，不代表 Go 版已具备可投产的自动修复能力。详见 [Go 重构方案](docs/go-rewrite-plan.md) 与 [P0 验收路线](docs/sre-p0-golden-path.md)。
 >
 > Go 只读示例：`go run ./cmd/sre-agent verify-bundle --scenario --file benchmarks/scenarios/checkout-latency.json`。输出的 `STRUCTURALLY_VALID` 不等于证据来源真实、根因成立或故障已恢复。GRPO 的 CPU-only 训练/适配器证据亦不等于实际 GPU 训练。ACP/EngageGuard 授权和 Temporal 恢复链路完成独立验证前，Go 端不得进行生产写入。
 
 
-证据优先（Evidence-first）的 Agentic 事件调研与安全修复参考实现，内含可运行的 **Golden Incident v0.1**，覆盖 Prometheus、Kubernetes、Decision Gateway 和 Temporal 持久审批。
+证据优先的故障调查参考实现：采集限定范围的 Kubernetes、Prometheus 观察，重放证据，区分事实和未验证的 RCA 假设。当前 Go 路径只读；原 Python Golden Incident 是独立的历史演示。
 
 ## 什么是本项目
 
@@ -19,6 +19,18 @@
 6. **事后验证** — 动作是否真的让系统恢复。
 
 核心边界刻意设定为：**模型提出；确定性策略授权；Temporal 拥有持久生命周期；执行器执行有界写入；可观测性验证事件是否真的恢复。**
+
+## AI Coding Agent 一句话体验
+
+把 [固定公开源码](https://github.com/avaargsh/sre-agent/tree/88f8b062210f7aa720dcbe7f367449bce7a33aeb) 和下面指令交给 Coding Agent：
+
+> 从固定源码版本在私有本地目录构建和校验只读 SRE Agent 原生程序与 Python wheel，离线安装，运行两个合成 Endpoint 调查案例，验收证据重放和拒绝错误摘要，返回真实运行结果、源码版本及校验值。不要接触生产集群、读取真实凭据、执行修复或声称验证根因。
+
+从可信固定源码体验的命令见英文 [一键体验流程](README.md#install-with-an-ai-coding-agent)。首次从源码构建需要 Go 1.27.5、Python 3.12、venv/pip 及经批准的 Hatchling 构建依赖；生成的 wheel 可离线安装。官方签名发行包尚未发布，不要从未验证来源执行安装脚本。
+
+### 2026-12-24 固定源码实际验收
+
+`88f8b062210f7aa720dcbe7f367449bce7a33aeb`（tree `531e0a0397449171adc084000e45440c57e97d3e`）：Python 3.12 共 1,191 项通过、18 个 Go 包 race/vet 通过、原生 Linux/amd64 构建真实 VCS clean、独立 wheel 离线安装成功；两种合成 Endpoint 案例及原生重放通过，错误摘要被拒绝。该原生程序还在真实本地 Kubernetes API 1.36.2/etcd 3.6.8 与 Prometheus 3.17.0 上读取合成 API 对象与采样：2 条观察证据、结构验证通过、0 支持的根因假设；只读账号 Secret 读取和扩缩容均被拒绝，撤权后 UNKNOWN 且不写入新证据。没有实际调度负载，非真实生产故障、Kind 生产或独立根因/恢复验收。
 
 本地 [告警 Webhook 接入预览](docs/alert-webhook-preview.md) 支持固定客户端证书的双向 TLS，冻结原始告警和 Go 规划器产物；不会自动调查或授权执行。
 
