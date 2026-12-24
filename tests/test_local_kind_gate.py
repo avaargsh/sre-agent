@@ -90,6 +90,7 @@ def test_clean_environment_disables_ambient_python_and_pip_overrides(monkeypatch
     assert "PYTHONOPTIMIZE" not in result and "PYTHONPATH" not in result
     assert "PIP_TARGET" not in result and result["PIP_CONFIG_FILE"] == os.devnull
     assert result["PYTHONNOUSERSITE"] == "1"
+    assert result["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
 def test_exact_revision_rejects_dirty_or_mismatched_checkout(monkeypatch, tmp_path):
@@ -115,6 +116,28 @@ def test_exact_revision_rejects_dirty_or_mismatched_checkout(monkeypatch, tmp_pa
     git("update-index", "--assume-unchanged", "tracked")
     with pytest.raises(ValueError, match="clean"):
         gate.revision(sha, tree)
+
+
+def test_exact_revision_rejects_ignored_input(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "test")
+    (repo / "main.go").write_text("package main\nfunc main() {}\n")
+    git("add", "main.go")
+    git("commit", "-qm", "initial")
+    sha, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+    monkeypatch.setattr(gate, "REPO", repo)
+    (repo / ".git/info/exclude").write_text("hidden.go\n")
+    (repo / "hidden.go").write_text("package main\nfunc init() {}\n")
+    assert git("status", "--porcelain") == ""
+    with pytest.raises(ValueError, match="ignored files"):
+        gate.revision(sha, tree)
+    (repo / "hidden.go").unlink()
+    assert gate.revision(sha, tree) == {"git_sha": sha, "git_tree": tree}
 
 
 @pytest.mark.parametrize("failure", ["tools", "remote", "daemon", "collision"])

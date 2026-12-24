@@ -53,7 +53,9 @@ def test_downloaded_oracle_gate_is_mandatory_before_reports_published():
     contracts = WORKFLOW.with_name("go.yml").read_text(encoding="utf-8")
     assert 'SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent"' in contracts
     assert 'SRE_ENDPOINT_ORACLE_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops"' in contracts
-    assert 'python -m pytest -v tests/test_endpoint_lab_oracle_recheck.py' in contracts
+    assert 'python -B -m pytest -p no:cacheprovider -v tests/test_endpoint_lab_oracle_recheck.py' in contracts
+    assert 'git worktree add --detach "$replay_tree" "$GITHUB_SHA"' in contracts
+    assert 'export PYTHONDONTWRITEBYTECODE=1' in contracts
 
 
 def test_downloaded_event_witness_is_required_before_publication():

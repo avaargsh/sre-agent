@@ -22,7 +22,10 @@ are rejected. Do not run on a shared or production Docker daemon.
 Check out the independently selected commit, then obtain its expected
 40-character commit and tree SHA from the release record (do not equate
 whatever HEAD happens to be with the trusted pins). Use a fresh, clean
-checkout, no hidden index flags, and output paths outside it.
+checkout, no hidden index flags or ignored files (including local bytecode/cache/venv),
+and output paths outside it. The gate refuses ignored inputs that can alter a
+Go build or Python evaluation without changing Git status. Use a new checkout
+for capture or review; the entrypoint and its children disable bytecode writes.
 
 ```bash
 python3 scripts/local_kind_gate.py check --case endpoint \

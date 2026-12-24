@@ -56,15 +56,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Prior test runs may have generated ignored caches. The local Kind
+          # verifier requires a fresh exact checkout, not an ignored-file exception.
+          replay_tree="$RUNNER_TEMP/sre-local-kind-replay-tree"
+          git worktree add --detach "$replay_tree" "$GITHUB_SHA"
+          trap 'git -C "$GITHUB_WORKSPACE" worktree remove "$replay_tree" || true' EXIT
+          cd "$replay_tree"
+          export PYTHONDONTWRITEBYTECODE=1
           SRE_ENDPOINT_ORACLE_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent" \
           SRE_ENDPOINT_ORACLE_RCA_CLI="$RUNNER_TEMP/sre-alert-venv/bin/agentic-aiops" \
           SRE_LOCAL_KIND_REPLAY=1 \
-            python -m pytest -v tests/test_endpoint_lab_oracle_recheck.py tests/test_local_kind_gate.py \
+            python -B -m pytest -p no:cacheprovider -v tests/test_endpoint_lab_oracle_recheck.py tests/test_local_kind_gate.py \
               | tee "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
           grep -F '::test_local_kind_review_transferred_endpoint PASSED' "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
           grep -F '::test_real_native_dns_review PASSED' "$RUNNER_TEMP/sre-exact-go/endpoint-oracle-recheck.log"
           SRE_ENDPOINT_EVENT_NATIVE="$RUNNER_TEMP/sre-exact-go/sre-agent" \
-            python -m pytest -v tests/test_endpoint_event_witness.py \
+            python -B -m pytest -p no:cacheprovider -v tests/test_endpoint_event_witness.py \
               | tee "$RUNNER_TEMP/sre-exact-go/endpoint-event-witness.log"
       - name: Bind CrashLoop receipt to exact native replay bytes (synthetic)
         shell: bash

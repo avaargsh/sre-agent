@@ -18,6 +18,10 @@ import subprocess
 import sys
 import tempfile
 
+if __name__ == "__main__":
+    # The entrypoint must not create ignored bytecode before its source check.
+    sys.dont_write_bytecode = True
+
 from verify_ci_evidence_bundle import publish_report, read_regular
 from verify_exact_tree import git, hidden_index_entries
 
@@ -36,8 +40,9 @@ def revision(sha, tree):
     if (git(REPO, "rev-parse", "HEAD") != sha or
             git(REPO, "rev-parse", "HEAD^{tree}") != tree):
         raise ValueError("checkout does not match independently expected commit and tree")
-    if hidden_index_entries(REPO) or git(REPO, "status", "--porcelain", "--untracked-files=normal"):
-        raise ValueError("exact clean Git checkout required")
+    if hidden_index_entries(REPO) or git(REPO, "status", "--porcelain", "--untracked-files=all",
+                                      "--ignored=matching"):
+        raise ValueError("exact clean Git checkout required (including ignored files)")
     return {"git_sha": sha, "git_tree": tree}
 
 
@@ -68,7 +73,8 @@ def clean_environment():
     # from the operator's development shell.
     return {key: value for key, value in os.environ.items()
             if not key.startswith(("PYTHON", "PIP_"))} | {
-                "PYTHONNOUSERSITE": "1", "PIP_CONFIG_FILE": os.devnull,
+                "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+                "PIP_CONFIG_FILE": os.devnull,
             }
 
 
