@@ -41,6 +41,14 @@ python3 -B scripts/verify_installed_endpoint.py --source --expect-source "$trust
 
 `88f8b062210f7aa720dcbe7f367449bce7a33aeb`（tree `531e0a0397449171adc084000e45440c57e97d3e`）：Python 3.12 共 1,191 项通过、18 个 Go 包 race/vet 通过、原生 Linux/amd64 构建真实 VCS clean、独立 wheel 离线安装成功；两种合成 Endpoint 案例及原生重放通过，错误摘要被拒绝。该原生程序还在真实本地 Kubernetes API 1.36.2/etcd 3.6.8 与 Prometheus 3.17.0 上读取合成 API 对象与采样：2 条观察证据、结构验证通过、0 支持的根因假设；只读账号 Secret 读取和扩缩容均被拒绝，撤权后 UNKNOWN 且不写入新证据。没有实际调度负载，非真实生产故障、Kind 生产或独立根因/恢复验收。
 
+本地 [告警 Webhook 接入预览](docs/alert-webhook-preview.md) 支持固定客户端证书的双向 TLS，冻结原始告警和 Go 规划器产物；不会自动调查或授权执行。
+
+## Linux/amd64 只读安装预览候选
+
+Go 契约工作流构建绑定 Git 提交的原生程序及 Python wheel，重新解包并离线安装，
+通过合成故障重放后才上传安装预览产物。参阅 [安装与 SHA-256 校验说明](docs/readonly-preview.md)。
+本预览不是生产发布，合成故障样例不能替代真实 Kubernetes 验收。
+
 ## 五分钟离线 Endpoint RCA 演示
 
 这是独立的只读离线体验，无需 Kubernetes、Docker、模型 API、凭据或其他仓库。
@@ -76,6 +84,12 @@ python scripts/verify_installed_endpoint.py --cli "$(command -v agentic-aiops)"
 和真实文件路径；平台不支持安全的 no-follow/nonblocking 打开时拒绝读取。
 这不是来源认证或不可变保管证明。完整英文说明见 [README](README.md)，
 原生 Go 回放见 [Endpoint Oracle](docs/go-endpoint-oracle.md)。
+
+如需查看 Python 离线评估的样本数，在同一个安装环境中运行
+`agentic-aiops evaluate-scenarios benchmarks/scenarios/checkout-latency.json`。
+这个固定样例只有一个被标记为已支持的假设，评估只检查引用能否在证据包中找到，
+不判断观察能否支撑结论。没有标记为已支持的假设时，不受支持的假设比例也可能是 0，须同时看
+`supported_claims`。恢复成功是样例预设的结果。机器消费可加 `--metrics-only`。
 
 ## Golden Incident v0.1
 
@@ -288,3 +302,19 @@ pytest -q
 ---
 
 > **语言说明**：GitHub 会根据访问者的语言偏好自动展示对应语言的 README。中文用户默认看到本文件（`README.zh-CN.md`）；英文原文保留在 `README.md`。
+
+## 原生 Replay → 可打印 RCA
+
+安装 Python 包并构建 Go CLI 后，可以对独立固定 SHA-256 的归档执行一次性只读诊断：
+
+```bash
+agentic-aiops replay-endpoint-rca /secure/path/capture.json \
+  --native-cli /tmp/sre-agent --sha256 "$REVIEWED_CAPTURE_SHA256" \
+  --namespace demo --service checkout --uid demo-service \
+  --expected-target-port 8080 --expected-selector app=checkout
+```
+
+默认输出 Markdown；`--format json` 输出带原生回执和摘要的结构化证据。
+可选 `--topology-snapshot` 只提供未独立验证的拓扑上下文。
+目标、基线、摘要与 Go 二进制必须由操作者独立选择；验证失败不输出 RCA。
+原生重放成功不等于真实根因、恢复、来源认证或执行授权。

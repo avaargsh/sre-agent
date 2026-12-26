@@ -74,6 +74,88 @@ func TestDNSOnlyFaultAndHealthyControlHaveIndependentTruth(t *testing.T){
   t.Fatalf("unsafe result %+v",result)
  }
 }
+func TestDNSOracleAcceptsTypedLoopbackTransportFailures(t *testing.T) {
+ for kind, want := range map[string]string{
+  "timeout": "DNS_TIMEOUT_WITH_IP_REACHABLE",
+  "connection_refused": "DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE",
+  "transport_error": "DNS_TRANSPORT_ERROR_WITH_IP_REACHABLE",
+ } {
+  t.Run(kind, func(t *testing.T) {
+   e, _, _ := fixture(t)
+   healthyRaw, err := decodeSnapshot(e.HealthyProbe, maxProbe)
+   if err != nil { t.Fatal(err) }
+   brokenRaw, err := decodeSnapshot(e.BrokenProbe, maxProbe)
+   if err != nil { t.Fatal(err) }
+   var p Probe
+   if err := json.Unmarshal(brokenRaw, &p); err != nil { t.Fatal(err) }
+   p.DNSWire = &DNSWireObservation{
+    SchemaVersion: "sre.dns-wire/v1",
+    Server: "127.0.0.1",
+    ServerPort: 53,
+    QueryID: 7,
+    QueryName: p.Host,
+    QueryType: "A",
+    RCode: -1,
+    AnswerAddresses: []string{},
+    Error: "resolver transport failed",
+    TransportErrorKind: kind,
+   }
+   e.BrokenProbe = frozen(t, p)
+   updatedRaw, err := json.Marshal(p)
+   if err != nil { t.Fatal(err) }
+   healthy, err := Diagnose(healthyRaw)
+   if err != nil { t.Fatal(err) }
+   broken, err := Diagnose(updatedRaw)
+   if err != nil { t.Fatal(err) }
+   if broken.Classification != want {
+    t.Fatalf("got %q, want %q", broken.Classification, want)
+   }
+   result, err := Evaluate(e, healthy, broken)
+   if err != nil { t.Fatal(err) }
+   if result.Verdict != "MATCHED_ISOLATED_DNS_FAULT" || result.BadClassification != want {
+    t.Fatalf("typed transport result was not preserved: %+v", result)
+   }
+  })
+ }
+}
+
+func TestDNSOracleRejectsUpstreamRCODEAsLocalLoopbackFault(t *testing.T) {
+ e, _, _ := fixture(t)
+ healthyRaw, err := decodeSnapshot(e.HealthyProbe, maxProbe)
+ if err != nil { t.Fatal(err) }
+ brokenRaw, err := decodeSnapshot(e.BrokenProbe, maxProbe)
+ if err != nil { t.Fatal(err) }
+ var p Probe
+ if err := json.Unmarshal(brokenRaw, &p); err != nil { t.Fatal(err) }
+ packet := dnsAnswerPacket(7, p.Host, 3)
+ sum := sha256.Sum256(packet)
+ p.DNSWire = &DNSWireObservation{
+  SchemaVersion: "sre.dns-wire/v1",
+  Server: "127.0.0.1",
+  ServerPort: 53,
+  QueryID: 7,
+  QueryName: p.Host,
+  QueryType: "A",
+  RCode: 3,
+  AnswerAddresses: []string{},
+  ResponseSHA256: hex.EncodeToString(sum[:]),
+  ResponseBase64: base64.StdEncoding.EncodeToString(packet),
+ }
+ e.BrokenProbe = frozen(t, p)
+ updatedRaw, err := json.Marshal(p)
+ if err != nil { t.Fatal(err) }
+ healthy, err := Diagnose(healthyRaw)
+ if err != nil { t.Fatal(err) }
+ broken, err := Diagnose(updatedRaw)
+ if err != nil { t.Fatal(err) }
+ if broken.Classification != "DNS_NXDOMAIN_WITH_IP_REACHABLE" {
+  t.Fatalf("expected explicit NXDOMAIN, got %+v", broken)
+ }
+ if _, err := Evaluate(e, healthy, broken); err == nil {
+  t.Fatal("upstream NXDOMAIN was accepted as proof of the injected loopback transport fault")
+ }
+}
+
 func TestDNSContradictionMustAbstainInsteadOfGuessing(t *testing.T){
  _,g,_:=fixture(t)
  raw,err:=base64.StdEncoding.DecodeString(g.Observed.RawResponseBase64)

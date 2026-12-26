@@ -10,20 +10,26 @@ on:
     paths:
       - "cmd/sre-agent/**"
       - "internal/observe/**"
+      - "internal/alertintake/**"
       - "internal/sourcejson/**"
       - "internal/evidence/**"
       - "demo/k8s/**"
       - "demo/go-observe/**"
+      - "src/agentic_aiops/**"
+      - "pyproject.toml"
       - "docs/go-readonly-golden.md"
       - ".github/workflows/go-readonly-kind.yml"
   pull_request:
     paths:
       - "cmd/sre-agent/**"
       - "internal/observe/**"
+      - "internal/alertintake/**"
       - "internal/sourcejson/**"
       - "internal/evidence/**"
       - "demo/k8s/**"
       - "demo/go-observe/**"
+      - "src/agentic_aiops/**"
+      - "pyproject.toml"
       - "docs/go-readonly-golden.md"
       - ".github/workflows/go-readonly-kind.yml"
 
@@ -36,6 +42,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Confirm exact event commit before live observation
+        run: test "$(git rev-parse HEAD)" = "${{ github.sha }}"
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -83,15 +91,22 @@ jobs:
             --file /tmp/sre-agent-alertmanager.json --cluster golden-aiops \
             --namespace golden-demo --deployment checkout-api \
             --out /tmp/sre-agent-alert-plan.json
-          /tmp/sre-agent investigate-alert \
-            --alert-file /tmp/sre-agent-alertmanager.json \
-            --plan /tmp/sre-agent-alert-plan.json --cluster golden-aiops \
-            --namespace golden-demo --deployment checkout-api \
-            --kube-api "$KUBE_API" --ca-file /tmp/sre-agent-ca.pem \
-            --kube-token-file /tmp/sre-agent-reader.token \
-            --prometheus http://127.0.0.1:19090 \
-            --query 'max(checkout_request_latency_seconds)' \
-            --out /tmp/sre-agent-alert-evidence.json
+          DELIVERY_DIR="$(mktemp -d /tmp/sre-alert-delivery.XXXXXX)"
+          for attempt in collected reused; do
+            /tmp/sre-agent investigate-alert \
+              --alert-file /tmp/sre-agent-alertmanager.json \
+              --plan /tmp/sre-agent-alert-plan.json --cluster golden-aiops \
+              --namespace golden-demo --deployment checkout-api \
+              --kube-api "$KUBE_API" --ca-file /tmp/sre-agent-ca.pem \
+              --kube-token-file /tmp/sre-agent-reader.token \
+              --prometheus http://127.0.0.1:19090 \
+              --query 'max(checkout_request_latency_seconds)' \
+              --dedup-dir "$DELIVERY_DIR" > "/tmp/sre-agent-alert-$attempt.json"
+          done
+          python demo/go-observe/verify_alert_delivery.py "$DELIVERY_DIR" \
+            /tmp/sre-agent-alertmanager.json /tmp/sre-agent-alert-plan.json \
+            /tmp/sre-agent-alert-collected.json /tmp/sre-agent-alert-reused.json \
+            /tmp/sre-agent-alert-evidence.json
           /tmp/sre-agent verify-bundle --file /tmp/sre-agent-alert-evidence.json
           python - <<'PY'
           import hashlib, json, pathlib
@@ -170,6 +185,25 @@ jobs:
           test "$FAIL_CLOSED" -eq 3
           test ! -e /tmp/sre-agent-invalid-alert-evidence.json
           echo "PASS synthetic Alertmanager -> real read-only kind evidence / tamper UNKNOWN"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Render reviewed alert evidence using installed RCA CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/alert-rca.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          python -m pip wheel --no-deps --wheel-dir "$work/dist" .
+          python -m venv "$work/venv"
+          "$work/venv/bin/python" -m pip install --no-deps --no-index "$work"/dist/*.whl
+          (
+            cd "$work"
+            env -u PYTHONPATH -u PYTHONHOME PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 \
+              "$work/venv/bin/agentic-aiops" render-rca /tmp/sre-agent-alert-evidence.json --format json > report.json
+          )
+          python demo/go-observe/verify_alert_rca.py /tmp/sre-agent-alert-evidence.json /tmp/sre-agent-alert-review.json "$work/report.json"
+          mv "$work/report.json" /tmp/sre-agent-alert-rca.json
       - name: Upload disposable investigation proof
         if: always()
         uses: actions/upload-artifact@v4
@@ -179,6 +213,9 @@ jobs:
             /tmp/sre-agent-checkout-evidence.json
             /tmp/sre-agent-alertmanager.json
             /tmp/sre-agent-alert-plan.json
+            /tmp/sre-agent-alert-collected.json
+            /tmp/sre-agent-alert-reused.json
             /tmp/sre-agent-alert-evidence.json
             /tmp/sre-agent-alert-review.json
+            /tmp/sre-agent-alert-rca.json
             /tmp/sre-prometheus-pf.log

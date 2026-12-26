@@ -193,3 +193,58 @@ def test_same_content_within_same_split_is_allowed_for_lab_repeats(tmp_path):
     right = episode(episode_id="train-2", family="pod-memory", split="train")
     loaded = load_episodes(write_jsonl(tmp_path, [left, right]))
     assert len(loaded) == 2
+
+
+@pytest.mark.parametrize("tool", [
+    "kubernetes.get_services",
+    "kubernetes.get_endpointslices",
+    "kubernetes.get_networkpolicies",
+])
+def test_readonly_network_resource_evidence_keeps_oracle_and_split_contract(tmp_path, tool):
+    item = episode()
+    item["observations"][0].update(tool=tool, text="Frozen resource snapshot")
+    ep, = load_episodes(write_jsonl(tmp_path, [item]))
+    prompt = build_prompt(ep)
+    assert tool in prompt and "Frozen resource snapshot" in prompt
+    assert "oom_killed" not in prompt and "required_evidence_ids" not in prompt
+    assert score_completion(ep, answer()) == 1.0
+    assert score_completion(ep, answer(evidence=("fabricated",))) == -1.0
+    heldout = episode(episode_id="holdout-1", family="renamed", split="test")
+    heldout["observations"] = item["observations"]
+    with pytest.raises(ValueError, match="content leakage"):
+        load_episodes(write_jsonl(tmp_path, [item, heldout]))
+
+
+@pytest.mark.parametrize("tool", [
+    "kubernetes.exec", "kubernetes.get_secrets", "kubernetes.patch_services",
+    "kubernetes.delete_networkpolicies", "kubernetes.get_*",
+    "kubernetes.get_services.extra", "kubernetes.get_Service",
+])
+def test_network_resource_extension_does_not_admit_arbitrary_tools(tmp_path, tool):
+    item = episode()
+    item["observations"][0]["tool"] = tool
+    with pytest.raises(ValueError, match="read-only"):
+        load_episodes(write_jsonl(tmp_path, [item]))
+
+
+@pytest.mark.parametrize("tool", [
+    "kubernetes.get_services",
+    "kubernetes.get_endpointslices",
+    "kubernetes.get_networkpolicies",
+])
+@pytest.mark.parametrize("heldout_split", ["validation", "test"])
+def test_network_evidence_reward_admits_only_train_ids(tmp_path, tool, heldout_split):
+    train = episode(episode_id="network-train", family="train-family")
+    held = episode(episode_id="network-held", family="held-family", split=heldout_split)
+    train["alert"] = "Synthetic training alert"
+    held["alert"] = "Independent held-out fixture alert"
+    train["observations"][0].update(tool=tool, text="Training network resource snapshot")
+    held["observations"][0].update(tool=tool, text="Held-out network resource snapshot")
+    train_ep, held_ep = load_episodes(write_jsonl(tmp_path, [train, held]))
+
+    # Evaluation may score held-out episodes directly; the reward callback must not.
+    assert score_completion(held_ep, answer()) == 1.0
+    reward = make_trl_reward([train_ep, held_ep])
+    assert reward([answer()], episode_id=["network-train"]) == [1.0]
+    with pytest.raises(ValueError, match="episode_id"):
+        reward([answer(), answer()], episode_id=["network-train", "network-held"])

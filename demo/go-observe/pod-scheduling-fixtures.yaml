@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: scheduling-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: scheduling-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["cpu-during"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: scheduling-reader
+subjects:
+  - kind: ServiceAccount
+    name: scheduling-reader
+    namespace: sre-scheduling-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: scheduling-reader
