@@ -255,6 +255,46 @@ def test_real_endpointslice_controller_readiness_reconciliation(tmp_path):
                         (group / name).write_bytes(blob)
                     (group / "capture.sha256").write_text(pin + "\n")
                     ccp_context_fixture(group, capture, node, node_meta, pod_bytes)
+
+                # Unready Pods still occupy EndpointSlices. Exercise a distinct
+                # controller transition to no selected Pods, which produces
+                # the native null endpoints/ports placeholder. Preserve the
+                # existing three-phase proof format and test this separately.
+                for phase, selected_names in (("one", NAMES[:1]), ("empty", ()), ("restored", NAMES)):
+                    for name in NAMES:
+                        lab.admin_request("PATCH", f"{PODS}/{name}", {"metadata": {"labels": {
+                            "app": "checkout-api" if name in selected_names else "excluded-fixture",
+                        }}}, patch=True)
+                    count = len(selected_names)
+
+                    def reconciled():
+                        raw = lab.admin_request("GET", SLICE_LIST)
+                        items = json.loads(raw)["items"]
+                        if count == 0:
+                            return (len(items) == 1 and items[0].get("endpoints", "missing") is None
+                                    and items[0].get("ports", "missing") is None)
+                        if not all(isinstance(item.get("endpoints"), list) for item in items):
+                            return False
+                        return endpoint_rows(raw, uid, pod_uids) == [(name, True) for name in selected_names]
+
+                    wait_ready(controller, reconciled, f"EndpointSlice selected Pods {phase}")
+                    assert len(json.loads(lab.admin_request("GET", SELECTED))["items"]) == count
+                    raw = subprocess.check_output([str(native), "capture-service-endpoints", *target,
+                                                  "--kube-api", f"http://127.0.0.1:{port}"], timeout=25)
+                    capture = json.loads(raw)
+                    report = capture["report"]
+                    assert report["ready_endpoints"] == count and report["source_authenticated"] is False
+                    assert base64.b64decode(capture["endpoint_slices_raw"]) == lab.admin_request(
+                        "GET", SLICE_LIST + "&" + urlencode({
+                            "resourceVersion": report["endpoint_slice_list_resource_version"],
+                            "resourceVersionMatch": "Exact"}))
+                    assert lab.admin_request("GET", SERVICE) == baseline_service
+                    archive = private / f"selected-{phase}.json"
+                    archive.write_bytes(raw)
+                    replay = json.loads(subprocess.check_output([str(native), "replay-service-endpoints", *target,
+                        "--capture", str(archive), "--sha256", hashlib.sha256(raw).hexdigest()], timeout=20))
+                    assert replay["status"] == "REPLAYED" and replay["ready_endpoints"] == count
+                    assert all(replay[key] is False for key in ("source_authenticated", "causality_verified", "execution_authorized"))
             # All proof is selected explicitly; never copy the private lab tree.
             if destination:
                 assert git("rev-parse", "HEAD") == expected_sha and git("rev-parse", "HEAD^{tree}") == tree
