@@ -971,7 +971,7 @@ pip install -e ".[dev]"
 pytest -q
 ```
 
-Go CLI development (the module declares Go 1.22; the race detector requires a working C toolchain):
+Go CLI development (Go 1.27.5 or later is required; the race detector requires a working C toolchain):
 
 ```bash
 go test -race ./...
