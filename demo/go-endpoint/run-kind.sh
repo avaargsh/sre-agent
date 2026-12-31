@@ -109,12 +109,16 @@ slices() {
     kubectl --kubeconfig="$OBS" get --raw "$EP_PATH" > "$dest"
   fi
 }
+# The native observer reads the full API object. The kubectl resource printer
+# strips managedFields by default, even at the same resourceVersion. Use raw
+# API GETs on both paths; preserve the oracle's complete JSON equality check.
+SERVICE_PATH='/api/v1/namespaces/golden-demo/services/checkout-api'
 service() {
   local auth="$1" dest="$2"
   if [[ "$auth" == "admin" ]]; then
-    kubectl -n golden-demo get svc checkout-api -o json > "$dest"
+    kubectl get --raw "$SERVICE_PATH" > "$dest"
   else
-    kubectl --kubeconfig="$OBS" -n golden-demo get svc checkout-api -o json > "$dest"
+    kubectl --kubeconfig="$OBS" get --raw "$SERVICE_PATH" > "$dest"
   fi
 }
 capture_observer() {

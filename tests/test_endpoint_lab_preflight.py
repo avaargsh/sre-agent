@@ -68,3 +68,39 @@ seq() { printf '1\\n2\\n'; }
         assert (tmp_path / "marker").exists()
     if action == "wait" and mode == "failure":
         assert "never converged" not in result.stderr
+
+
+def test_service_snapshots_use_same_raw_resource_as_native_observer(tmp_path):
+    """kubectl's resource printer strips managedFields even at the same RV."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    functions = source[source.index("# kubectl resource-printer"):source.index("capture_observer() {")]
+    raw = {"apiVersion": "v1", "kind": "Service",
+           "metadata": {"resourceVersion": "42", "managedFields": [{"manager": "lab"}]}}
+    fixture = tmp_path / "raw.json"
+    fixture.write_text(json.dumps(raw))
+    env = dict(os.environ, OBS=str(tmp_path / "observer"), FIXTURE=str(fixture),
+               ADMIN_OUT=str(tmp_path / "admin.json"), OBS_OUT=str(tmp_path / "observer.json"),
+               CALLS=str(tmp_path / "calls"))
+    harness = r'''
+set -euo pipefail
+kubectl() {
+  if [[ "$1" == "--kubeconfig=$OBS" ]]; then
+    printf 'observer\n' >> "$CALLS"
+    shift
+  else
+    printf 'admin\n' >> "$CALLS"
+  fi
+  [[ "$#" -eq 3 && "$1" == get && "$2" == --raw &&
+     "$3" == /api/v1/namespaces/golden-demo/services/checkout-api ]] || return 51
+  cat "$FIXTURE"
+}
+''' + functions + r'''
+service admin "$ADMIN_OUT"
+service observer "$OBS_OUT"
+'''
+    result = subprocess.run(["bash", "-c", harness], env=env, text=True,
+                            capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "calls").read_text() == "admin\nobserver\n"
+    assert (tmp_path / "admin.json").read_bytes() == fixture.read_bytes()
+    assert (tmp_path / "observer.json").read_bytes() == fixture.read_bytes()
