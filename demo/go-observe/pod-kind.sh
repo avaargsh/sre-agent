@@ -7,6 +7,7 @@ ns=sre-pod-lab
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test "$(kubectl config current-context)" = "$context"
 kind get clusters | grep -Fxq sre-pod-diagnosis
+python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",18081)); s.close()'
 work=$(mktemp -d)
 proxy_pid=
 created=0
@@ -55,7 +56,8 @@ for check in 'list pods' 'get pod/other' 'get secrets' 'patch pod/crash' 'delete
 done
 test "$(r auth can-i get pod/crash --subresource=log -n "$ns" || true)" = no
 test "$(r auth can-i get pod/crash -n default || true)" = no
-r proxy --address=127.0.0.1 --port=18081 > "$work/proxy.log" 2>&1 &
+# Own the actual kubectl PID, not a background shell function.
+kubectl --kubeconfig "$work/reader.json" proxy --address=127.0.0.1 --port=18081 > "$work/proxy.log" 2>&1 &
 proxy_pid=$!
 api=http://127.0.0.1:18081
 for i in $(seq 1 30); do

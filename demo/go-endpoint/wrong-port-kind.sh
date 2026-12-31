@@ -58,7 +58,8 @@ for check in 'list pods' 'get services' 'list secrets' 'patch deployments' 'crea
   read -r verb resource <<< "$check"
   test "$(k auth can-i "$verb" "$resource" --as="$sa" -n golden-demo || true)" = no
 done
-reader proxy --address=127.0.0.1 --port=18085 > "$work/proxy.log" 2>&1 &
+# Own the actual kubectl PID, not a background shell function.
+kubectl --kubeconfig "$work/reader" proxy --address=127.0.0.1 --port=18085 > "$work/proxy.log" 2>&1 &
 proxy_pid=$!
 for _ in $(seq 1 30); do
   kill -0 "$proxy_pid"

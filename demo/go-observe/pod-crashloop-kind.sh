@@ -30,6 +30,7 @@ test -z "$(git status --porcelain --untracked-files=normal)"
 test "$(kubectl config current-context)" = "$context"
 kind get clusters | grep -Fxq "$cluster"
 test ! -e "$PROOF_DIR" && test ! -L "$PROOF_DIR"
+python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",18083)); s.close()'
 work=$(mktemp -d)
 proxy_pid=
 created=0
@@ -76,7 +77,8 @@ done
 test "$(r auth can-i create "pod/$pod" --subresource=exec -n "$ns" || true)" = no
 test "$(r auth can-i get "pod/$pod" --subresource=log -n "$ns" || true)" = no
 test "$(r auth can-i get "pod/$pod" -n default || true)" = no
-r proxy --address=127.0.0.1 --port=18083 > "$work/proxy.log" 2>&1 &
+# Own the actual kubectl PID, not a background shell function.
+kubectl --kubeconfig "$work/reader.json" proxy --address=127.0.0.1 --port=18083 > "$work/proxy.log" 2>&1 &
 proxy_pid=$!
 api=http://127.0.0.1:18083
 path="/api/v1/namespaces/$ns/pods/$pod"

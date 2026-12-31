@@ -8,6 +8,7 @@ umask 077
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test -z "$(git status --porcelain --untracked-files=normal)"
 test ! -e "$PROOF_DIR" && test ! -L "$PROOF_DIR"
+python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",18084)); s.close()'
 work=$(mktemp -d)
 scenario=${SCHEDULING_LAB_SCENARIO:-cpu}
 ns=sre-scheduling-lab
@@ -79,7 +80,8 @@ for check in 'list pods' "get pod/$control" 'list events' 'get secrets' 'list no
   test "$(r auth can-i "$verb" "$resource" -n "$ns" || true)" = no
 done
 test "$(r auth can-i create "pod/$target" --subresource=exec -n "$ns" || true)" = no
-r proxy --address=127.0.0.1 --port=18084 > "$work/proxy.log" 2>&1 &
+# Own the actual kubectl PID, not a background shell function.
+kubectl --kubeconfig "$work/reader.json" proxy --address=127.0.0.1 --port=18084 > "$work/proxy.log" 2>&1 &
 proxy_pid=$!
 api=http://127.0.0.1:18084
 for _ in $(seq 1 30); do
