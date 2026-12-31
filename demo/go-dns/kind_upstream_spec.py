@@ -63,6 +63,13 @@ def lab_pod(name, http_ip=None):
         return pod(name, PYTHON_IMAGE, ["python", "/lab/kind_upstream_node.py", "upstream", http_ip],
                    source, {"exec": {"command": ["test", "-f", MODE_FILE]}})
     if name == "forwarder":
-        return pod(name, COREDNS_IMAGE, ["/coredns", "-conf", "/etc/lab/Corefile"],
-                   ("forwarder-config", "/etc/lab"), {"tcpSocket": {"port": DNS_PORT}})
+        result = pod(name, COREDNS_IMAGE, ["/coredns", "-conf", "/etc/lab/Corefile"],
+                     ("forwarder-config", "/etc/lab"), {"tcpSocket": {"port": DNS_PORT}})
+        # The pinned upstream binary carries cap_net_bind_service=ep.
+        # Linux refuses exec with EPERM if that file capability lies outside
+        # the bounding set, even though the lab uses only unprivileged 1053.
+        # Preserve drop ALL and no privilege escalation; add only the binary's
+        # existing single capability to this dedicated non-root test Pod.
+        result["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = ["NET_BIND_SERVICE"]
+        return result
     raise ValueError("unknown lab Pod")

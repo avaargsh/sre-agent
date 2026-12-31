@@ -103,8 +103,14 @@ its own temporary kubeconfig from **that named Kind cluster**, never from the
 current kubectl context, and exclusively creates the `sre-upstream-dns`
 namespace. It refuses an existing namespace. The four test-owned Pods
 (client, dedicated CoreDNS, UDP upstream and HTTP backend) mount no
-ServiceAccount token, run as non-root without Linux capabilities, and use
-immutable script/Corefile ConfigMaps. There is no modification of
+ServiceAccount token, run non-root with no privilege escalation, and use
+immutable script/Corefile ConfigMaps. All containers drop ALL Linux
+capabilities; only the dedicated CoreDNS forwarder adds NET_BIND_SERVICE
+because the pinned upstream /coredns binary carries that file capability
+and otherwise fails exec with EPERM. The forwarder still listens on 1053;
+client, UDP upstream and HTTP backend add no capabilities. This exception
+is limited to the disposable forwarder, and the witness requires the exact
+container security context. There is no modification of
 `kube-system`, cluster-wide DNS, the default resolver, or any production
 resource. The isolated CoreDNS image is version-pinned (not digest-pinned)
 and forwards only to the fixed upstream Pod IP; caching is not configured.

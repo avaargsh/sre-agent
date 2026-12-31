@@ -109,6 +109,23 @@ class KindContractTests(unittest.TestCase):
                      "production_causality_verified", "execution_authorized"):
             self.assertIs(result[flag], False)
 
+    def test_only_dedicated_forwarder_retains_pinned_binary_file_capability(self):
+        for name in spec.PODS:
+            security = spec.lab_pod(name, SERVICE)["spec"]["containers"][0]["securityContext"]
+            self.assertEqual(security["capabilities"]["drop"], ["ALL"])
+            self.assertEqual(security["capabilities"].get("add", []),
+                             ["NET_BIND_SERVICE"] if name == "forwarder" else [])
+            self.assertIs(security["allowPrivilegeEscalation"], False)
+            self.assertIs(security["runAsNonRoot"], True)
+        for name, capabilities in (("client", {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]}),
+                                   ("forwarder", {"drop": ["ALL"]}),
+                                   ("forwarder", {"drop": ["ALL"], "add": ["NET_BIND_SERVICE", "NET_ADMIN"]})):
+            proof = fixture()
+            pod = next(p for p in proof["phases"][0]["pods_before"]["items"] if p["metadata"]["name"] == name)
+            pod["spec"]["containers"][0]["securityContext"]["capabilities"] = capabilities
+            with self.assertRaises(ValueError):
+                witness.review(proof)
+
     def test_accepts_preserved_upstream_transaction(self):
         proof = fixture()
         rows = [json.loads(line) for line in proof["upstream_log"].splitlines()]
