@@ -242,12 +242,26 @@ def capture_phase(path, name, uid, scenario="crashloop"):
         require(not witness.get("lastState"), "witness has unexpected prior termination")
     if name == "during":
         previous = app["lastState"]["terminated"]
-        require(set(app["state"]) == {"waiting"} and app["state"]["waiting"]["reason"] == "CrashLoopBackOff"
+        waiting = (set(app["state"]) == {"waiting"}
+                   and app["state"]["waiting"]["reason"] == "CrashLoopBackOff")
+        # Kubernetes may expose the current terminated container throughout
+        # kubelet backoff. Admit that distinct native OOM signal only for the
+        # bounded memory lab, with current AND previous termination identity.
+        current_oom = False
+        if memory and set(app["state"]) == {"terminated"}:
+            current = app["state"]["terminated"]
+            prior_id = previous.get("containerID")
+            current_oom = (type(current.get("exitCode")) is int and current["exitCode"] == 137
+                           and current.get("reason") == "OOMKilled"
+                           and bool(app_id) and current.get("containerID") == app_id
+                           and type(prior_id) is str and bool(prior_id) and prior_id != app_id)
+        require((waiting or current_oom)
                 and app["ready"] is False and app_restarts > 0 and type(previous["exitCode"]) is int
                 and previous["exitCode"] == exit_code and previous["reason"] == termination_reason and bool(backoffs),
                 "missing controlled termination or kubelet BackOff")
         require(evidence["probe.txt"] == (b"sentinel=present\nprobe=unreachable\nlivez=unreachable\n" if liveness else b"sentinel=present\nprobe=unreachable\n"), "fault probe did not fail")
-        findings = [{"container": "app", "code": "CrashLoopBackOff", "temporal_scope": "current"}]
+        findings = [{"container": "app", "code": "OOMKilled" if current_oom else "CrashLoopBackOff",
+                     "temporal_scope": "current"}]
         state = "SIGNALS_PRESENT"
     else:
         require(running(app) and bool(app_id) and (app_restarts == 0 if name in ("before", "injected") else app_restarts > 0),
@@ -308,7 +322,8 @@ def capture_phase(path, name, uid, scenario="crashloop"):
                 "missing immutable bounded-lab image identity")
         observation.update(app_image_id=image_ids[0], witness_image_id=image_ids[1])
     if memory:
-        observation.update(memory_limit_bytes=64 * 1024 * 1024, last_oom_exit_code=last_oom)
+        observation.update(memory_limit_bytes=64 * 1024 * 1024, last_oom_exit_code=last_oom,
+                           app_state=next(iter(app["state"])))
     if liveness:
         observation.update(liveness_failed_events=failed, liveness_killing_events=killed,
                            liveness_killing_count=sum(killed.values()), last_exit_code=None if name in ("before", "injected") else 0,

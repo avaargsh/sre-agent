@@ -71,7 +71,9 @@ def events(phase):
 def report(path, value, phase):
     findings = []
     if phase == "during":
-        findings.append({"container": "app", "code": "CrashLoopBackOff", "temporal_scope": "current"})
+        app = value["status"]["containerStatuses"][0]
+        code = "OOMKilled" if "terminated" in app["state"] else "CrashLoopBackOff"
+        findings.append({"container": "app", "code": code, "temporal_scope": "current"})
     if phase != "before":
         findings.append({"container": "app", "code": "OOMKilled", "temporal_scope": "historical"})
     return {"schema_version": "sre.pod-diagnosis/v1", "target": {"Namespace": NS, "Name": POD, "UID": UID},
@@ -230,3 +232,42 @@ def test_real_control_plane_memory_fixture_admission_and_rbac(tmp_path):
             assert lab.request("GET", path + "/log", token=token)[0] == 403
             assert lab.request("POST", path + "/exec", token=token)[0] == 403
             assert json.loads(lab.admin_request("GET", path))["metadata"].get("labels", {}) == admitted["metadata"].get("labels", {})
+
+
+def terminated_oom(proof):
+    value = pod("during")
+    app = value["status"]["containerStatuses"][0]
+    # Kubernetes 1.37 real capture showed a current terminated state
+    # (OOMKilled, exit 137) while kubelet was backing off.
+    app["state"] = {"terminated": {"exitCode": 137, "reason": "OOMKilled",
+                                    "containerID": app["containerID"]}}
+    app["lastState"]["terminated"]["containerID"] = "containerd://prior-oom"
+    bind(proof / "during", value, "during")
+    return value
+
+
+def test_current_terminated_oom_is_distinct_from_waiting_backoff(proof):
+    terminated_oom(proof)
+    rows = oracle.collect_observations(proof, UID, scenario=SCENARIO)
+    assert rows["during"]["memory_limit_bytes"] == 64 * 1024 * 1024
+    assert rows["during"]["last_oom_exit_code"] == 137
+    assert rows["after"]["last_oom_exit_code"] == 137
+
+
+@pytest.mark.parametrize("problem", ["current_reason", "current_exit", "current_id", "missing_event", "false_waiting_finding", "missing_historical", "same_terminated_id"])
+def test_terminated_oom_requires_current_and_historical_evidence(proof, problem):
+    value = terminated_oom(proof)
+    app = value["status"]["containerStatuses"][0]
+    if problem == "current_reason": app["state"]["terminated"]["reason"] = "Error"
+    elif problem == "current_exit": app["state"]["terminated"]["exitCode"] = 79
+    elif problem == "current_id": app["state"]["terminated"]["containerID"] = "containerd://other"
+    elif problem == "missing_historical": app["lastState"] = {}
+    elif problem == "same_terminated_id": app["lastState"]["terminated"]["containerID"] = app["containerID"]
+    bind(proof / "during", value, "during")
+    if problem == "missing_event": write(proof / "during" / "events.json", events("before"))
+    if problem == "false_waiting_finding":
+        r = report(proof / "during", value, "during")
+        r["assessment"]["findings"][0]["code"] = "CrashLoopBackOff"
+        write(proof / "during" / "report.json", r)
+    with pytest.raises((ValueError, KeyError, TypeError, OSError)):
+        oracle.collect_observations(proof, UID, scenario=SCENARIO)
