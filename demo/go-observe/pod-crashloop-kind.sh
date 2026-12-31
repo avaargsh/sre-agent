@@ -30,7 +30,7 @@ test -z "$(git status --porcelain --untracked-files=normal)"
 test "$(kubectl config current-context)" = "$context"
 kind get clusters | grep -Fxq "$cluster"
 test ! -e "$PROOF_DIR" && test ! -L "$PROOF_DIR"
-python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",18083)); s.close()'
+python3 -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",18083)); s.close()'
 work=$(mktemp -d)
 proxy_pid=
 created=0

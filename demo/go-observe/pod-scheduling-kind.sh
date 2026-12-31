@@ -8,7 +8,7 @@ umask 077
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test -z "$(git status --porcelain --untracked-files=normal)"
 test ! -e "$PROOF_DIR" && test ! -L "$PROOF_DIR"
-python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",18084)); s.close()'
+python3 -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",18084)); s.close()'
 work=$(mktemp -d)
 scenario=${SCHEDULING_LAB_SCENARIO:-cpu}
 ns=sre-scheduling-lab
