@@ -97,7 +97,11 @@ func validateReadinessAnchor(a ReadinessAnchor) error {
 	return nil
 }
 
-func boundedVersion(v string) bool { return len(v) > 0 && len(v) <= 128 && strings.TrimSpace(v) == v }
+// The request sentinel "0" does not identify a concrete observed revision.
+// Keep every other version opaque, as in the Service topology verifier.
+func boundedVersion(v string) bool {
+	return len(v) > 0 && len(v) <= 128 && v != "0" && strings.TrimSpace(v) == v
+}
 
 func VerifyReadinessFollowup(a ReadinessAnchor, r ReadinessFollowup) error {
 	if err := validateReadinessAnchor(a); err != nil {
