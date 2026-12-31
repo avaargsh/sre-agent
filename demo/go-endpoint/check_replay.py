@@ -18,7 +18,10 @@ RECEIPT_KEYS = {
     "ready_endpoints", "source_authenticated", "causality_verified",
     "execution_authorized",
 }
-PREDICTION_KEYS = {"schema_version", "classification", "ready_endpoints"}
+PREDICTION_KEYS = {
+    "schema_version", "classification", "ready_endpoints", "service",
+    "endpoint_slices", "list_resource_version", "expected_selector",
+}
 
 
 def read_bounded(path, limit):

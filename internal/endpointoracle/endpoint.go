@@ -106,6 +106,7 @@ func EvaluateRaw(episodeRaw,predictionRaw []byte)(Result,error){
 
 type sliceList struct {
  Kind string `json:"kind"`
+ APIVersion string `json:"apiVersion"`
  Metadata struct {
   ResourceVersion string `json:"resourceVersion"`
   Continue json.RawMessage `json:"continue"`
@@ -116,15 +117,20 @@ type sliceList struct {
    UID string `json:"uid"`
    Name string `json:"name"`
    Namespace string `json:"namespace"`
+   ResourceVersion string `json:"resourceVersion"`
+   DeletionTimestamp json.RawMessage `json:"deletionTimestamp"`
    Labels map[string]string `json:"labels"`
    OwnerReferences []struct {
     APIVersion string `json:"apiVersion"`
     Kind string `json:"kind"`
     Name string `json:"name"`
     UID string `json:"uid"`
+    Controller *bool `json:"controller"`
+    BlockOwnerDeletion *bool `json:"blockOwnerDeletion"`
    } `json:"ownerReferences"`
   } `json:"metadata"`
   AddressType string `json:"addressType"`
+  Ports json.RawMessage `json:"ports"`
   Endpoints []struct {
    Addresses []string `json:"addresses"`
    Conditions struct {
@@ -194,7 +200,7 @@ func inspect(raw []byte,namespace,service,serviceUID string)(observation,error){
  seenUIDs:=map[string]bool{}
  seenNames:=map[string]bool{}
  seenGroups:=map[string]endpointGroup{}
- for _,item:=range list.Items{
+ for index,item:=range list.Items{
   meta:=item.Metadata
   if meta.Name==""||len(meta.Name)>253||meta.UID==""||seenUIDs[meta.UID]||seenNames[meta.Name]||
    meta.Namespace!=namespace||meta.Labels==nil||
@@ -203,12 +209,14 @@ func inspect(raw []byte,namespace,service,serviceUID string)(observation,error){
    return observation{},errors.New("invalid or off-scope EndpointSlice membership")
   }
   serviceOwners:=0
+  controllerOwner:=false
   for _,owner:=range meta.OwnerReferences{
    if owner.Kind!="Service"{continue}
    serviceOwners++
    if serviceOwners>1||owner.APIVersion!="v1"||owner.Name!=service||owner.UID==""||owner.UID!=serviceUID{
     return observation{},errors.New("EndpointSlice Service owner identity mismatch")
    }
+   controllerOwner=owner.Controller!=nil&&*owner.Controller&&owner.BlockOwnerDeletion!=nil&&*owner.BlockOwnerDeletion
   }
   // Built-in controller slices must be tied to the selected Service UID.
   // Legacy/custom label-only slices remain unauthenticated observations.
@@ -217,7 +225,26 @@ func inspect(raw []byte,namespace,service,serviceUID string)(observation,error){
   }
   seenUIDs[meta.UID]=true
   seenNames[meta.Name]=true
-  if item.Endpoints==nil{return observation{},errors.New("EndpointSlice endpoints array missing or null")}
+  if item.Endpoints==nil{
+   // The native Kubernetes v1 EndpointSlice controller can represent an
+   // empty Service with one placeholder containing explicit null endpoints
+   // AND ports. Do not treat a missing field, custom manager, or incomplete
+   // owner identity as an empty collection. This remains a source-only
+   // observation: metadata does not authenticate the API or authorize action.
+   var presence struct{Items []map[string]json.RawMessage `json:"items"`}
+   if err:=json.Unmarshal(raw,&presence);err!=nil||len(presence.Items)!=len(list.Items)||
+    !bytes.Equal(bytes.TrimSpace(presence.Items[index]["endpoints"]),[]byte("null"))||
+    !bytes.Equal(bytes.TrimSpace(item.Ports),[]byte("null"))||
+    list.APIVersion!="discovery.k8s.io/v1"||len(list.Items)!=1||
+    meta.Labels["endpointslice.kubernetes.io/managed-by"]!="endpointslice-controller.k8s.io"||
+    serviceOwners!=1||len(meta.OwnerReferences)!=1||!controllerOwner||
+    meta.ResourceVersion==""||meta.ResourceVersion=="0"||len(meta.ResourceVersion)>maxEndpointSliceResourceVersionBytes||
+    (len(meta.DeletionTimestamp)!=0&&!bytes.Equal(bytes.TrimSpace(meta.DeletionTimestamp),[]byte("null")))||
+    (item.AddressType!="IPv4"&&item.AddressType!="IPv6"){
+    return observation{},errors.New("EndpointSlice endpoints array missing or null")
+   }
+   continue
+  }
   if len(item.Endpoints)>256{return observation{},errors.New("EndpointSlice too many endpoints")}
   for _,endpoint:=range item.Endpoints{
    if endpoint.Conditions.Ready==nil||len(endpoint.Addresses)==0||len(endpoint.Addresses)>16{

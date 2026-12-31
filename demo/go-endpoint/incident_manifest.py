@@ -13,9 +13,18 @@ COMMON = tuple(f"{phase}-{suffix}" for phase in ("before", "during", "after")
     "observed-service.json", "observed-endpointslices.json", "observed-service-after.json",
     "observer-report.json", "episode.json", "prediction.json", "evaluation.json",
 )
+PREFLIGHT = ("preflight.json", "preflight.json.service.json")
+FAULT_PREFLIGHT = tuple(f"preflight-{phase}.json{suffix}" for phase in ("zero", "recovered")
+                        for suffix in ("", ".service.json"))
 FAULT = ("zero-pods.json", "convergence-probes.txt") + tuple(
     f"forged-{variant}{suffix}" for variant in ("count", "recovery", "digest")
     for suffix in (".json", "-log.txt")
+)
+
+
+READINESS = ("convergence-probes.txt",) + tuple(
+    f"{phase}-{suffix}" for phase in ("before", "during", "after")
+    for suffix in ("deployment.json", "pods.json", "health.txt")
 )
 
 
@@ -41,7 +50,9 @@ def read_file(directory, name, limit=MAX_FILE):
 
 def build(root):
     artifacts = []
-    for scenario, names in (("control", COMMON), ("no-ready", COMMON + FAULT)):
+    for scenario, names in (("control", COMMON + PREFLIGHT),
+                            ("no-ready", COMMON + FAULT + FAULT_PREFLIGHT),
+                            ("readiness", COMMON + PREFLIGHT + FAULT_PREFLIGHT + READINESS)):
         directory = os.open(scenario, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
         try:
             expected_names = set(names)
@@ -60,7 +71,7 @@ def build(root):
                 raise ValueError("scenario artifact directory changed during inventory")
         finally:
             os.close(directory)
-    manifest = {"schema_version": "sre.endpoint-lab-manifest/v1", "artifacts": artifacts,
+    manifest = {"schema_version": "sre.endpoint-lab-manifest/v2", "artifacts": artifacts,
                 "source_authenticated": False, "causality_verified": False,
                 "execution_authorized": False}
     return (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")

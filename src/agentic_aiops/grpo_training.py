@@ -19,6 +19,10 @@ READ_ONLY_TOOLS = frozenset({
     "kubernetes.get_events",
     "kubernetes.get_logs",
     "kubernetes.get_nodes",
+    # Frozen resource observations only; this list grants no runtime/API access.
+    "kubernetes.get_services",
+    "kubernetes.get_endpointslices",
+    "kubernetes.get_networkpolicies",
     "prometheus.query",
 })
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
@@ -345,10 +349,15 @@ def score_completion(episode: SREEpisode, completion: Any) -> float:
 def make_trl_reward(
     episodes: Sequence[SREEpisode],
 ) -> Callable[..., list[float]]:
-    """Reward adapter using trusted episode ID from the dataset column."""
-    index = {ep.episode_id: ep for ep in episodes}
-    if len(index) != len(episodes):
+    """Train-only reward lookup; held-out Oracle labels are never scored here."""
+    if len({ep.episode_id for ep in episodes}) != len(episodes):
         raise ValueError("duplicate episode_id in reward lookup")
+    if any(type(ep.split) is not str or ep.split not in ("train", "validation", "test")
+           for ep in episodes):
+        raise ValueError("invalid split in reward lookup")
+    index = {ep.episode_id: ep for ep in episodes if ep.split == "train"}
+    if not index:
+        raise ValueError("reward lookup requires at least one train episode")
 
     def reward(
         completions: list[str],

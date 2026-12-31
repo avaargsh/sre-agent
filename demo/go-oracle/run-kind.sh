@@ -2,6 +2,7 @@
 # Runs only inside an ephemeral kind cluster. ADMIN writes are deliberate fault
 # injection; the read-only SRE observer has GET Service and nothing else.
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/probe-stability.sh"
 
 kubectl apply -f demo/k8s/golden-stack.yaml
 kubectl apply -f demo/go-oracle/reader-role.yaml
@@ -94,6 +95,7 @@ PY
 
 # Normal control: no injected fault; no false positive may escape.
 CONTROL="$ROOT/control"
+stable_probe "$CONTROL" before 200
 admin_snapshot "$CONTROL/before.json"
 probe "$CONTROL" before
 admin_snapshot "$CONTROL/during.json"
@@ -105,15 +107,18 @@ evaluate "$CONTROL" control-001 NO_FAULT UNKNOWN CORRECT_REJECTION
 
 # Fault episode: ONLY test administrator mutates Service targetPort.
 FAULT="$ROOT/misroute"
+stable_probe "$FAULT" before 200
 admin_snapshot "$FAULT/before.json"
 probe "$FAULT" before
 kubectl -n golden-demo patch svc checkout-api --type=merge \
   -p '{"spec":{"ports":[{"port":8080,"targetPort":1}]}}'
+stable_probe "$FAULT" during 0
 admin_snapshot "$FAULT/during.json"
 observer_snapshot "$FAULT/observed.json"
 probe "$FAULT" during
 kubectl -n golden-demo patch svc checkout-api --type=merge \
   -p '{"spec":{"ports":[{"port":8080,"targetPort":8080}]}}'
+stable_probe "$FAULT" after 200
 admin_snapshot "$FAULT/after.json"
 probe "$FAULT" after
 evaluate "$FAULT" fault-001 SERVICE_TARGETPORT_MISROUTED SERVICE_TARGETPORT_MISROUTED MATCHED_INJECTED_FAULT
@@ -122,17 +127,18 @@ evaluate "$FAULT" fault-001 SERVICE_TARGETPORT_MISROUTED SERVICE_TARGETPORT_MISR
 # stable; the test ADMIN points Service selector at a nonexistent label. The
 # read-only observer sees only the Service during-fault response.
 SELECTOR="$ROOT/selector"
+stable_probe "$SELECTOR" before 200
 admin_snapshot "$SELECTOR/before.json"
 probe "$SELECTOR" before
 kubectl -n golden-demo patch svc checkout-api --type=merge \
   -p '{"spec":{"selector":{"app":"checkout-no-match"}}}'
-sleep 5 # allow EndpointSlice / kube-proxy update to converge
+stable_probe "$SELECTOR" during 0
 admin_snapshot "$SELECTOR/during.json"
 observer_snapshot "$SELECTOR/observed.json"
 probe "$SELECTOR" during
 kubectl -n golden-demo patch svc checkout-api --type=merge \
   -p '{"spec":{"selector":{"app":"checkout-api"}}}'
-sleep 5
+stable_probe "$SELECTOR" after 200
 admin_snapshot "$SELECTOR/after.json"
 probe "$SELECTOR" after
 evaluate "$SELECTOR" selector-001 SERVICE_SELECTOR_MISMATCH SERVICE_SELECTOR_MISMATCH MATCHED_INJECTED_FAULT

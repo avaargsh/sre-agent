@@ -46,6 +46,6 @@ kubectl() { cat "$SOURCE"; }
 seq() { printf '1\\n'; }
 sleep() { :; }
 ''' + function + '\nwait_zero_pods "$OUTPUT"\n'
-    result = subprocess.run(["bash", "-c", harness], env=env,
+    result = subprocess.run(["bash", "-c", harness], env=env, cwd=SCRIPT.parents[2],
                             text=True, capture_output=True, timeout=10)
     assert result.returncode == expected, result.stdout + result.stderr

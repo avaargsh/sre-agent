@@ -1,0 +1,65 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: golden-demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: golden-demo
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: checkout-api
+  template:
+    metadata:
+      labels:
+        app: checkout-api
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: checkout
+          image: python:3.12-slim
+          # The entrypoint creates only the known healthy path, before serving.
+          command: ["sh", "-c", "printf ok > /tmp/healthz; exec python -m http.server 8080 --bind 0.0.0.0 --directory /tmp"]
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout-api
+  namespace: golden-demo
+spec:
+  selector:
+    app: checkout-api
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: wrong-port-client
+  namespace: golden-demo
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: client
+      image: curlimages/curl:8.16.0
+      command: ["sh", "-c", "sleep 3600"]

@@ -2,10 +2,23 @@
 # G2h - run ONLY inside a disposable kind cluster. All Pod creation is done
 # by CI test admin. The SRE observer owns only GET on two named Pod logs.
 set -euo pipefail
-ROOT=/tmp/go-dns-proof
-mkdir -p "$ROOT"
-chmod 0700 "$ROOT"
-
+unset PYTHONOPTIMIZE
+ROOT=${SRE_DNS_PROOF_DIR:-/tmp/go-dns-proof}
+if ! (umask 077; mkdir -m 0700 "$ROOT"); then
+  echo "FAIL: DNS proof root already exists or cannot be created: $ROOT" >&2
+  exit 1
+fi
+if [[ "$(kubectl config current-context)" != "kind-golden-dns" ]] || ! kind get clusters | grep -Fxq golden-dns; then
+  echo "FAIL: expected disposable kind-golden-dns cluster" >&2
+  exit 1
+fi
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/sre-dns.XXXXXX")"
+trap 'rm -rf -- "$WORK"' EXIT
+umask 077
+ADMIN="$WORK/admin.kubeconfig"
+kind get kubeconfig --name golden-dns > "$ADMIN"
+export KUBECONFIG="$ADMIN"
+kubectl create namespace golden-demo
 kubectl apply -f demo/k8s/golden-stack.yaml
 kubectl apply -f demo/go-dns/reader-role.yaml
 kubectl -n golden-demo rollout status deployment/checkout-api --timeout=180s
@@ -19,7 +32,7 @@ test -n "$SERVICE_IP"
 kubectl -n golden-demo create configmap sre-dns-probe-script \
   --from-file=probe.py=demo/go-dns/probe.py \
   --dry-run=client -o yaml | kubectl apply -f -
-cat >/tmp/sre-dns-client-pods.yaml <<EOF
+cat >"$WORK/client-pods.yaml" <<EOF
 apiVersion: v1
 kind: Pod
 metadata:
@@ -85,7 +98,7 @@ spec:
       configMap:
         name: sre-dns-probe-script
 EOF
-kubectl apply -f /tmp/sre-dns-client-pods.yaml
+kubectl apply -f "$WORK/client-pods.yaml"
 kubectl -n golden-demo wait pod/dns-good --for=jsonpath='{.status.phase}'=Succeeded --timeout=180s
 kubectl -n golden-demo wait pod/dns-bad --for=jsonpath='{.status.phase}'=Succeeded --timeout=180s
 
@@ -109,42 +122,44 @@ test "$(kubectl auth can-i create pods/exec --as="$SA" -n golden-demo)" = no
 test "$(kubectl auth can-i patch pods --as="$SA" -n golden-demo)" = no
 
 API="$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}')"
-kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > /tmp/go-dns-ca.crt
+kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$WORK/ca.crt"
 TOKEN="$(kubectl -n golden-demo create token sre-dns-reader --duration=10m)"
-OBS_CONFIG=/tmp/go-dns-observer.kubeconfig
-kubectl config --kubeconfig="$OBS_CONFIG" set-cluster read-only-kind --server="$API" --certificate-authority=/tmp/go-dns-ca.crt --embed-certs=true >/dev/null
+OBS_CONFIG="$WORK/observer.kubeconfig"
+kubectl config --kubeconfig="$OBS_CONFIG" set-cluster read-only-kind --server="$API" --certificate-authority="$WORK/ca.crt" --embed-certs=true >/dev/null
 kubectl config --kubeconfig="$OBS_CONFIG" set-credentials observer --token="$TOKEN" >/dev/null
 kubectl config --kubeconfig="$OBS_CONFIG" set-context observer --cluster=read-only-kind --user=observer >/dev/null
 kubectl config --kubeconfig="$OBS_CONFIG" use-context observer >/dev/null
 chmod 0600 "$OBS_CONFIG"
 
-cleanup() { rm -f "$OBS_CONFIG" /tmp/go-dns-ca.crt; }
-trap cleanup EXIT
 
 kubectl --kubeconfig="$OBS_CONFIG" -n golden-demo logs pod/dns-good -c probe > "$ROOT/observer-dns-good.log"
 kubectl --kubeconfig="$OBS_CONFIG" -n golden-demo logs pod/dns-bad -c probe > "$ROOT/observer-dns-bad.log"
 
-go build -o /tmp/sre-agent-dns ./cmd/sre-agent
-/tmp/sre-agent-dns diagnose-dns --probe "$ROOT/observer-dns-good.log" --out "$ROOT/healthy-observation.json"
-/tmp/sre-agent-dns diagnose-dns --probe "$ROOT/observer-dns-bad.log" --out "$ROOT/broken-observation.json"
+SRE_AGENT_BIN="$WORK/sre-agent"
+go build -o "$SRE_AGENT_BIN" ./cmd/sre-agent
+"$SRE_AGENT_BIN" diagnose-dns --probe "$ROOT/observer-dns-good.log" --out "$ROOT/healthy-observation.json"
+"$SRE_AGENT_BIN" diagnose-dns --probe "$ROOT/observer-dns-bad.log" --out "$ROOT/broken-observation.json"
 
 # Hold the admin episode until the log-only observer predictions are frozen.
 python3 demo/go-dns/build_episode.py --directory "$ROOT"
-/tmp/sre-agent-dns evaluate-dns \
+"$SRE_AGENT_BIN" evaluate-dns \
   --episode "$ROOT/episode.json" \
   --healthy "$ROOT/healthy-observation.json" \
   --broken "$ROOT/broken-observation.json" \
   --out "$ROOT/evaluation.json"
 
-python3 - <<'PY'
-import base64, hashlib, json, pathlib
-d=pathlib.Path('/tmp/go-dns-proof')
+python3 - "$ROOT" <<'PY'
+import base64, hashlib, json, pathlib, sys
+d=pathlib.Path(sys.argv[1])
 e=json.loads((d/'episode.json').read_text())
 g=json.loads((d/'healthy-observation.json').read_text())
 b=json.loads((d/'broken-observation.json').read_text())
 r=json.loads((d/'evaluation.json').read_text())
 assert g['classification']=='HEALTHY_NAME_AND_IP',g
-assert b['classification']=='DNS_FAILURE_WITH_IP_REACHABLE',b
+assert b['classification'] in {
+    'DNS_TIMEOUT_WITH_IP_REACHABLE',
+    'DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE',
+},b
 assert r['verdict']=='MATCHED_ISOLATED_DNS_FAULT',r
 assert r['production_causality_verified'] is False,r
 for label in ('service','healthy_pod','broken_pod','healthy_probe','broken_probe'):
@@ -170,9 +185,9 @@ print('PASS: real isolated DNS failure, healthy FQDN control and direct-IP HTTP 
 PY
 
 # Adversarial negative inputs must fail closed with exit 3 and NO output.
-python3 - <<'PY'
-import base64, hashlib, json, pathlib
-d=pathlib.Path('/tmp/go-dns-proof')
+python3 - "$ROOT" <<'PY'
+import base64, hashlib, json, pathlib, sys
+d=pathlib.Path(sys.argv[1])
 good=json.loads((d/'healthy-observation.json').read_text())
 bad=json.loads((d/'broken-observation.json').read_text())
 episode=json.loads((d/'episode.json').read_text())
@@ -209,7 +224,7 @@ for variant in class target admin-policy contradiction; do
    contradiction) EP="$ROOT/forged-contradiction.json" ;;
  esac
  set +e
- /tmp/sre-agent-dns evaluate-dns --episode "$EP" \
+ "$SRE_AGENT_BIN" evaluate-dns --episode "$EP" \
    --healthy "$ROOT/healthy-observation.json" --broken "$BROKEN" \
    --out "$ROOT/forged-$variant-result.json" > "$ROOT/forged-$variant.log" 2>&1
  rc=$?

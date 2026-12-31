@@ -25,6 +25,7 @@ _MAX_GROUPS = 128
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _MAX_LINE_BYTES = 128 * 1024
 _MAX_COMPLETION_BYTES = 8192
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def validate_capture_inputs(
@@ -127,6 +128,77 @@ def _stage_bytes(final: Path, payload: bytes) -> Path:
     return stage
 
 
+def _validate_training_admission(
+    admission: dict[str, Any] | None,
+    *,
+    dataset_sha256: str,
+    selected: tuple[SREEpisode, ...],
+) -> dict[str, Any] | None:
+    """Bind the rollout receipt to the exact verified admission result."""
+    if admission is None:
+        return None
+    expected_fields = {
+        "schema_version", "status", "release_receipt_sha256",
+        "approval_sha256", "keyring_sha256", "train_dataset_sha256",
+        "train_manifest_sha256", "train_receipt_ledger_sha256",
+        "approver_id", "key_id", "episode_count", "episodes",
+        "training_admission_authorized", "production_eligible",
+        "source_authenticated", "live_fault_injection_verified",
+        "model_runtime_independently_verified",
+    }
+    if type(admission) is not dict or set(admission) != expected_fields:
+        raise ValueError("training admission fields are incomplete or unknown")
+    if (
+        admission["schema_version"] != "sre.grpo.training-admission/v1"
+        or admission["status"] != "TRAINING_ADMISSION_AUTHORIZED"
+        or admission["training_admission_authorized"] is not True
+        or admission["production_eligible"] is not False
+        or admission["source_authenticated"] is not False
+        or admission["live_fault_injection_verified"] is not False
+        or admission["model_runtime_independently_verified"] is not False
+    ):
+        raise ValueError("training admission status or safety flags are invalid")
+    for field in (
+        "release_receipt_sha256", "approval_sha256", "keyring_sha256",
+        "train_dataset_sha256", "train_manifest_sha256",
+        "train_receipt_ledger_sha256",
+    ):
+        value = admission[field]
+        if type(value) is not str or not _SHA256.fullmatch(value):
+            raise ValueError(f"invalid training admission {field}")
+    if admission["train_dataset_sha256"] != dataset_sha256:
+        raise ValueError("training admission dataset SHA-256 does not match capture dataset")
+    for field in ("approver_id", "key_id"):
+        value = admission[field]
+        if type(value) is not str or not value.strip() or len(value) > 96:
+            raise ValueError(f"invalid training admission {field}")
+    episodes = admission["episodes"]
+    if type(episodes) is not tuple or any(
+        getattr(episode, "split", None) != "train" for episode in episodes
+    ):
+        raise ValueError("training admission Episodes must be a train-only tuple")
+    if (
+        type(admission["episode_count"]) is not int
+        or admission["episode_count"] != len(selected)
+        or len(episodes) != len(selected)
+        or tuple(ep.episode_id for ep in episodes)
+        != tuple(ep.episode_id for ep in selected)
+    ):
+        raise ValueError("training admission Episode inventory does not match capture dataset")
+    return {
+        "status": admission["status"],
+        "release_receipt_sha256": admission["release_receipt_sha256"],
+        "approval_sha256": admission["approval_sha256"],
+        "keyring_sha256": admission["keyring_sha256"],
+        "train_dataset_sha256": admission["train_dataset_sha256"],
+        "train_manifest_sha256": admission["train_manifest_sha256"],
+        "train_receipt_ledger_sha256": admission["train_receipt_ledger_sha256"],
+        "approver_id": admission["approver_id"],
+        "key_id": admission["key_id"],
+        "episode_count": admission["episode_count"],
+    }
+
+
 def capture_rollout_groups(
     dataset: str | Path,
     *,
@@ -140,6 +212,7 @@ def capture_rollout_groups(
     group_size: int = 4,
     seed: int = 42,
     max_new_tokens: int = 192,
+    training_admission: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate all groups before publishing create-only JSONL and manifest.
 
@@ -151,6 +224,9 @@ def capture_rollout_groups(
         model=model, model_revision=model_revision,
         group_size=group_size, seed=seed, max_new_tokens=max_new_tokens,
         output=output, manifest=manifest,
+    )
+    admission_manifest = _validate_training_admission(
+        training_admission, dataset_sha256=dataset_sha, selected=selected,
     )
     rows = qwen3_chat_rows(
         tokenizer, selected, max_prompt_tokens=1024,
@@ -209,7 +285,8 @@ def capture_rollout_groups(
                      "top_p": 0.8, "top_k": 20},
         "thinking_disabled": True,
         "model_runtime_independently_verified": False,
-        "training_admission_authorized": False,
+        "training_admission_authorized": admission_manifest is not None,
+        "training_admission": admission_manifest,
         "production_release_authorized": False,
         "oracle_exposed_to_sampler": False,
     }

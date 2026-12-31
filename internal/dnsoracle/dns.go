@@ -16,6 +16,7 @@ import (
  "reflect"
  "strings"
 
+ "github.com/avaargsh/sre-agent/internal/dnswire"
  "github.com/avaargsh/sre-agent/internal/evidence"
  "github.com/avaargsh/sre-agent/internal/oracle"
 )
@@ -24,6 +25,7 @@ const maxSource=2<<20
 const maxProbe=16<<10
 
 type Probe struct {
+ DNSWire *DNSWireObservation `json:"dns_wire,omitempty"`
  SchemaVersion string `json:"schema_version"`
  Host string `json:"host"`
  ServiceIP string `json:"service_ip"`
@@ -73,16 +75,11 @@ func decodeSnapshot(s oracle.Snapshot,limit int)([]byte,error){
  if err!=nil||len(b)==0||len(b)>limit{return nil,errors.New("invalid or empty source bytes")}
  h:=sha256.Sum256(b)
  if hex.EncodeToString(h[:])!=s.ResponseSHA256{return nil,errors.New("source hash mismatch")}
- // Source SHA proves byte equality, not unambiguous JSON interpretation.
- // G2g's token-stream validation rejects nested duplicate keys even when a
- // forged/admin-controlled snapshot has a correctly recomputed hash.
  if err:=evidence.ValidateUniqueJSONObject(b);err!=nil{
   return nil,fmt.Errorf("ambiguous DNS source JSON: %w",err)
  }
  return b,nil
 }
-// parseProbe explicitly rejects duplicate JSON keys, unknown fields, trailing
-// objects and nonfinite/malformed values before deriving any diagnostic label.
 func parseProbe(raw []byte)(Probe,error){
  var p Probe
  if len(raw)==0||len(raw)>maxProbe{return p,errors.New("DNS log exceeds byte budget")}
@@ -132,10 +129,9 @@ func parseProbe(raw []byte)(Probe,error){
  for _,addr:=range p.DNSAddresses{
   if net.ParseIP(addr)==nil{return Probe{},errors.New("non-IP DNS result")}
  }
+ if err:=validateDNSWire(p);err!=nil{return Probe{},err}
  return p,nil
 }
-// Diagnose sees only one observer-readable probe log, never the operator's
-// injected Pod spec or held-out scenario label. Contradictions must abstain.
 func Diagnose(raw []byte)(Observation,error){
  p,err:=parseProbe(raw)
  if err!=nil{return Observation{},err}
@@ -149,6 +145,32 @@ func Diagnose(raw []byte)(Observation,error){
  if !p.DNSOK&&len(p.DNSAddresses)==0&&p.DNSError!=""&&
   p.NameHTTPStatus==0&&p.DirectHTTPStatus==200{
   classification="DNS_FAILURE_WITH_IP_REACHABLE"
+  if p.DNSWire!=nil {
+   if p.DNSWire.ResponseBase64!="" {
+    switch p.DNSWire.RCode {
+    case 3: classification="DNS_NXDOMAIN_WITH_IP_REACHABLE"
+    case 2: classification="DNS_SERVFAIL_WITH_IP_REACHABLE"
+    case 0:
+     wireBytes, _ := base64.StdEncoding.DecodeString(p.DNSWire.ResponseBase64)
+     parsed, _ := dnswire.ParseResponse(wireBytes, uint16(p.DNSWire.QueryID), p.Host)
+     switch {
+     case len(parsed.CNAMEChain)>0 && len(parsed.Answers)==0:
+      classification="DNS_CNAME_ONLY_WITH_IP_REACHABLE"
+     case parsed.AnswerCount==0:
+      classification="DNS_NODATA_WITH_IP_REACHABLE"
+     default:
+      classification="DNS_ANSWER_TYPE_MISMATCH_WITH_IP_REACHABLE"
+     }
+    default: classification="DNS_RCODE_FAILURE_WITH_IP_REACHABLE"
+    }
+   } else {
+    switch p.DNSWire.TransportErrorKind {
+    case "timeout": classification="DNS_TIMEOUT_WITH_IP_REACHABLE"
+    case "connection_refused": classification="DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE"
+    case "transport_error": classification="DNS_TRANSPORT_ERROR_WITH_IP_REACHABLE"
+    }
+   }
+  }
  }
  return Observation{SchemaVersion:"sre.dns-observation/v1",
   Classification:classification,Host:p.Host,ServiceIP:p.ServiceIP,Observed:snapshot(raw)},nil
@@ -195,9 +217,17 @@ func validPod(raw []byte,name,host,ip string,broken bool)error{
  if env["SERVICE_IP"]!=ip||env["SERVICE_HOST"]!=host{return errors.New("probe Pod target disagrees with actual Service")}
  return nil
 }
-// Evaluate replays both frozen test-admin pod specs and their original logs,
-// then compares two separately generated read-only observations. A fabricated
-// pair of administrator and observer artifacts remains outside this trust model.
+func isIsolatedClientResolverFailure(classification string) bool {
+ switch classification {
+ case "DNS_FAILURE_WITH_IP_REACHABLE",
+  "DNS_TIMEOUT_WITH_IP_REACHABLE",
+  "DNS_CONNECTION_REFUSED_WITH_IP_REACHABLE",
+  "DNS_TRANSPORT_ERROR_WITH_IP_REACHABLE":
+  return true
+ default:
+  return false
+ }
+}
 func Evaluate(e Episode,healthy,broken Observation)(Result,error){
  if e.SchemaVersion!="sre.dns-oracle/v1"||len(e.EpisodeID)==0||len(e.EpisodeID)>128{
   return Result{},errors.New("invalid operator episode contract")
@@ -237,7 +267,7 @@ func Evaluate(e Episode,healthy,broken Observation)(Result,error){
   !strings.Contains(badProbe.Resolver,"nameserver 127.0.0.1"){
   return Result{},errors.New("in-pod /etc/resolv.conf contradicts admin DNS injection")
  }
- if h.Classification!="HEALTHY_NAME_AND_IP"||b.Classification!="DNS_FAILURE_WITH_IP_REACHABLE"{
+ if h.Classification!="HEALTHY_NAME_AND_IP"||!isIsolatedClientResolverFailure(b.Classification){
   return Result{},errors.New("not enough independent evidence to classify an isolated DNS fault")
  }
  return Result{SchemaVersion:"sre.dns-evaluation/v1",EpisodeID:e.EpisodeID,

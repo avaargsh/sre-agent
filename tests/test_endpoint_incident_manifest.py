@@ -15,6 +15,11 @@ COMMON = [f"{phase}-{suffix}" for phase in ("before", "during", "after")
     "observed-service.json", "observed-endpointslices.json", "observed-service-after.json",
     "observer-report.json", "episode.json", "prediction.json", "evaluation.json",
 ]
+PREFLIGHT = ["preflight.json", "preflight.json.service.json"]
+FAULT_PREFLIGHT = [f"preflight-{phase}.json{suffix}" for phase in ("zero", "recovered")
+                   for suffix in ("", ".service.json")]
+READINESS = ["convergence-probes.txt"] + [f"{phase}-{suffix}" for phase in ("before", "during", "after")
+              for suffix in ("deployment.json", "pods.json", "health.txt")]
 FAULT = ["zero-pods.json", "convergence-probes.txt"] + [
     f"forged-{variant}{suffix}" for variant in ("count", "recovery", "digest")
     for suffix in (".json", "-log.txt")
@@ -23,7 +28,9 @@ FAULT = ["zero-pods.json", "convergence-probes.txt"] + [
 
 @pytest.fixture
 def root(tmp_path):
-    for scenario, names in (("control", COMMON), ("no-ready", COMMON + FAULT)):
+    for scenario, names in (("control", COMMON + PREFLIGHT),
+                            ("no-ready", COMMON + FAULT + FAULT_PREFLIGHT),
+                            ("readiness", COMMON + PREFLIGHT + FAULT_PREFLIGHT + READINESS)):
         directory = tmp_path / scenario
         directory.mkdir()
         for name in names:
@@ -41,7 +48,7 @@ def test_inventory_is_deterministic_and_binds_every_required_file(root):
     assert first.returncode == 0, first.stderr
     assert first.stdout == invoke(root).stdout
     manifest = json.loads(first.stdout)
-    assert manifest["schema_version"] == "sre.endpoint-lab-manifest/v1"
+    assert manifest["schema_version"] == "sre.endpoint-lab-manifest/v2"
     assert manifest["source_authenticated"] is manifest["causality_verified"] is manifest["execution_authorized"] is False
     paths = sorted(str(p.relative_to(root)) for p in root.glob("*/*"))
     assert [entry["path"] for entry in manifest["artifacts"]] == paths
@@ -95,3 +102,12 @@ def test_inventory_rejects_unlisted_artifacts(root):
     result = invoke(root)
     assert result.returncode == 3 and not result.stdout
     assert result.stderr.startswith(b"UNKNOWN:")
+
+
+@pytest.mark.parametrize("path", ["control/preflight.json.service.json", "no-ready/preflight-recovered.json",
+                                  "readiness/during-deployment.json", "readiness/during-pods.json",
+                                  "readiness/during-health.txt"])
+def test_new_inventory_requires_actual_lab_outputs(root, path):
+    (root / path).unlink()
+    result = invoke(root)
+    assert result.returncode == 3 and not result.stdout
