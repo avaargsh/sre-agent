@@ -62,3 +62,26 @@ wait "$proxy_pid" || true
     result = subprocess.run(["bash", "-c", harness], env=env, capture_output=True,
                             text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("relative", SCRIPTS)
+def test_proxy_port_guard_rejects_an_owned_listener_and_allows_release(relative):
+    import re
+    import socket
+
+    source = (REPO / relative).read_text()
+    preflight = next(line for line in source.splitlines()
+                     if "socket.socket()" in line and "127.0.0.1" in line)
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        command = re.sub(r'("127\.0\.0\.1",)\d+', rf'\g<1>{port}', preflight)
+        assert command != preflight
+        blocked = subprocess.run(["bash", "-c", command], capture_output=True,
+                                 text=True, timeout=5)
+        assert blocked.returncode != 0
+    allowed = subprocess.run(["bash", "-c", command], capture_output=True,
+                             text=True, timeout=5)
+    assert allowed.returncode == 0, allowed.stderr
